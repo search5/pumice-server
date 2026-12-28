@@ -747,6 +747,13 @@ class SyncServiceServicer:
                     if meta.get("refused"):
                         current = meta.get("current") or server_meta
                         need_download.append(wire_types.FileMeta(**{k: current[k] for k in ("path", "modified_at_ms", "size_bytes", "content_hash", "is_deleted")}))
+                        # Always a conflict here, unlike a denied tombstone (below), which needs a
+                        # sent hash in the path's history: this delete had already been ALLOWED --
+                        # the device had the scanned server version (its base/local hash matched,
+                        # or its cursor covered it) -- and was refused only under the path lock,
+                        # because the file changed since (another device's upload) or couldn't be
+                        # verified/removed. Either way the device's delete of a version it had was
+                        # undone, which is exactly what the conflict tells the user.
                         conflicts.append(path)
                         continue
                     server_files[path] = meta
