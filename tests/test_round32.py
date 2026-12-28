@@ -330,23 +330,22 @@ def test_a_non_string_hash_is_no_hash():
 
 # Round 41 ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_backup_cut_short_is_removed_when_the_delete_is_refused(tmp_path, monkeypatch):
+def test_a_refused_delete_leaves_another_versions_backup_alone(tmp_path, monkeypatch):
+    # (Round 44: a copy cut short is _backup_file's own to remove -- round 42; a name already
+    # taken belongs to another version, which the refusal must not touch.)
     import hashlib
     import pumice_server.service as service_mod
     from test_service_conditional_delete import delta, tombstone
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
-    before = set((tmp_path / "history").rglob("*.bak"))
-
-    def half_backup(src, dst):
-        with open(dst, "wb") as f:
-            f.write(b"x")
-        raise OSError("disk full")
-
-    monkeypatch.setattr(service_mod, "_backup_file", half_backup)
+    monkeypatch.setattr(service_mod.time, "time", lambda: 1.0)
+    monkeypatch.setattr(service_mod.secrets, "token_hex", lambda n: "abcd")
+    taken = tmp_path / "history" / "alice" / "vault1" / "1000_abcd.bak"
+    taken.parent.mkdir(parents=True, exist_ok=True)
+    taken.write_text("another version")
     delta(servicer, [tombstone(base_hash=hashlib.sha256(b"server version").hexdigest())])
     assert note.exists()
-    assert set((tmp_path / "history").rglob("*.bak")) == before
+    assert taken.read_text() == "another version"
 
 
 def test_an_old_part_file_isnt_a_kept_merge_base_version(tmp_path):
@@ -438,3 +437,24 @@ def test_a_failed_upload_batch_leaves_no_backup(tmp_path, monkeypatch):
     except Exception:
         pass
     assert set((tmp_path / "history").rglob("*.bak")) == before
+
+
+
+# Round 44 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_an_mcp_backup_never_copies_over_a_name_already_taken(tmp_path, monkeypatch):
+    import pytest
+    import pumice_server.mcp_resource as mcp_mod
+    from pumice_server.mcp_resource import McpResource
+    res = McpResource(_repo(), str(tmp_path))
+    src = tmp_path / "a.md"
+    src.write_text("new")
+    backup_dir = tmp_path / "history" / "alice" / "v"
+    backup_dir.mkdir(parents=True)
+    monkeypatch.setattr(mcp_mod.time, "time", lambda: 1.0)
+    monkeypatch.setattr(mcp_mod.secrets, "token_hex", lambda n: "abcd")
+    taken = backup_dir / "1000_abcd.bak"
+    taken.write_text("an older version")
+    with pytest.raises(FileExistsError):
+        res._backup_vault_file("alice", "v", str(src))
+    assert taken.read_text() == "an older version"

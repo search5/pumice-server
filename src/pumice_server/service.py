@@ -70,7 +70,7 @@ DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes 
 from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, FALLBACK_TEMP_PREFIX, in_server_temp_dir, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
-TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
+TEMP_MAX_AGE_SECONDS = 3600  # same as temp_gc.clean_temp_files' max age
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -609,11 +609,8 @@ class SyncServiceServicer:
                 # Without its backup the delete would leave no copy anywhere: refused, so the
                 # client gets the file back (and can delete it again once the backup works).
                 logger.error(f"Failed to create backup before deletion of {path}, delete refused: {backup_err}")
-                if backup_file_path and os.path.exists(backup_file_path):
-                    try:
-                        os.remove(backup_file_path)  # a copy cut short (no row points at it)
-                    except OSError:
-                        pass
+                # (A copy cut short was removed by _backup_file itself; a name already taken is
+                # another version's backup -- left alone.)
                 return {"refused": True, "current": old_meta}
 
             try:
