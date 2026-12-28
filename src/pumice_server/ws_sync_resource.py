@@ -106,11 +106,11 @@ def _str_or_empty(value) -> str:
 
 def _file_meta_from_dict(d: dict) -> "wire_types.FileMeta":
     return wire_types.FileMeta(
-        path=d.get("path", ""),
+        path=_str_or_empty(d.get("path")),
         modified_at_ms=d.get("modifiedAtMs", 0),
         size_bytes=d.get("sizeBytes", 0),
-        content_hash=d.get("contentHash", ""),
-        is_deleted=d.get("isDeleted", False),
+        content_hash=_str_or_empty(d.get("contentHash")),
+        is_deleted=d.get("isDeleted") is True,  # only a real true deletes (not "false")
         base_hash=_str_or_empty(d.get("baseHash")),
         local_hash=_str_or_empty(d.get("localHash")),
     )
@@ -436,7 +436,7 @@ class SyncWsSession:
         size_bytes = payload.get("sizeBytes", 0)
         modified_at_ms = payload.get("modifiedAtMs", 0)
         # Only bookmarks.json / community-plugins.json pushes carry this (see config_merge.py).
-        base_hash = payload.get("baseHash", "")
+        base_hash = _str_or_empty(payload.get("baseHash"))
         try:
             # perFileMax (see #11_websocket_동기화_프로토콜_설계.md's re-analysis), advertised in
             # init_ok -- rejected before any dedup lookup or disk work, same as the now-removed
