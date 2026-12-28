@@ -62,7 +62,21 @@ def test_mcp_refuses_a_trailing_space_vault_where_keys_pad(tmp_path):
     assert resolve_vault_file_path(str(tmp_path), "alice", "notes", "a.md").endswith("notes/a.md")
 
 
-def test_mcp_doesnt_write_a_merged_settings_file(tmp_path):
+def test_mcp_doesnt_change_a_merged_settings_file_but_reads_it(tmp_path):
     (tmp_path / "vaults" / "alice" / "notes").mkdir(parents=True)
     with pytest.raises(ToolError):
-        resolve_vault_file_path(str(tmp_path), "alice", "notes", ".obsidian/bookmarks.json", must_exist=False)
+        resolve_vault_file_path(str(tmp_path), "alice", "notes", ".obsidian/bookmarks.json", must_exist=False,
+                                changing=True)
+    # Reads (read_note, and the whole-vault scans of search/write) still reach it (round 31).
+    assert resolve_vault_file_path(str(tmp_path), "alice", "notes", ".obsidian/bookmarks.json").endswith("bookmarks.json")
+
+
+def test_the_purge_generation_counts_up_only_once_the_purge_is_done(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    seen = []
+    real = r.purge_vault
+    r.purge_vault = lambda *a: (seen.append(servicer._purge_generation.get(("alice", "vault1"), 0)), real(*a))[1]
+    asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), FakeContext()))
+    assert seen == [0]
+    assert servicer._purge_generation[("alice", "vault1")] == 1

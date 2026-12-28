@@ -89,7 +89,7 @@ class McpResource(Resource):
         super().__init__()
         self._repository = repository
         self._data_dir = data_dir
-        self._pads = bool(getattr(repository, "pads_key_spaces", False))
+        self._pads = getattr(repository, "pads_key_spaces", False) is True  # as service._get_vault_path
         self._sessions: Dict[str, _McpSession] = {}
 
     def render_OPTIONS(self, request: Request) -> bytes:
@@ -269,7 +269,7 @@ class McpResource(Resource):
         not continuous sync traffic, so the extra backup-per-write cost doesn't matter here, and
         skipping the dedup check keeps this simpler."""
         final_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path, must_exist=False,
-                                               refuse_trailing_space=self._pads)
+                                               refuse_trailing_space=self._pads, changing=True)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), path):
             raise ToolError(f"Invalid path: '{path}'")
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -309,7 +309,7 @@ class McpResource(Resource):
         """Backs up the last physical version (if it still exists on disk) then removes it --
         mirrors service.py's _delete_on_server exactly."""
         full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path,
-                                               refuse_trailing_space=self._pads)
+                                               refuse_trailing_space=self._pads, changing=True)
         backup_file_path = None
         if os.path.exists(full_path):
             backup_file_path = self._backup_vault_file(owner_username, vault_id, full_path)
@@ -321,9 +321,9 @@ class McpResource(Resource):
         service.py's own rename-detected write path (finalize_pushed_file always backs up the
         file at its new location, even though content is unchanged)."""
         old_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, old_path,
-                                               refuse_trailing_space=self._pads)
+                                               refuse_trailing_space=self._pads, changing=True)
         new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path, must_exist=False,
-                                               refuse_trailing_space=self._pads)
+                                               refuse_trailing_space=self._pads, changing=True)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), new_path):
             raise ToolError(f"Invalid path: '{new_path}'")
         # A file already there on disk (put there outside sync, not scanned yet) is never replaced --
