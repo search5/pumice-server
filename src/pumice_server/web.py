@@ -353,11 +353,10 @@ def get_authenticated_user(request):
 # the same reason the DB tables are keyed by (owner_username, vault_id) now -- vault_id alone
 # ("Obsidian Vault" being Obsidian's own default name) isn't unique across accounts.
 def get_vault_path(data_dir: str, owner_username: str, vault_id: str) -> str:
-    vaults_dir = os.path.join(data_dir, "vaults", owner_username)
-    vault_path = os.path.abspath(os.path.join(vaults_dir, vault_id))
-    if not vault_path.startswith(os.path.abspath(vaults_dir)):
-        raise ValueError("Invalid vault ID")
-    return vault_path
+    # The same rule as the sync service's (vault_paths.resolve_vault_dir): one plain folder under
+    # the owner's -- a string-prefix check let "../alice2/v" through for owner "alice".
+    from .vault_paths import resolve_vault_dir
+    return resolve_vault_dir(os.path.join(data_dir, "vaults"), owner_username, vault_id)
 
 # Helper that resolves the publish metadata directory
 def get_publish_meta_dir(data_dir: str, owner_username: str, vault_id: str) -> str:
