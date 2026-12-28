@@ -176,19 +176,13 @@ class _FakePg:
         return R()
 
 
-def test_an_index_being_built_by_another_instance_is_left_alone():
-    conn = _FakePg(lock_ok=False, valid=False)
-    SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
-    assert not any(s.startswith(("DROP", "CREATE")) for s in conn.statements)
-
-
-def test_the_upgrade_holds_and_releases_the_advisory_lock():
+def test_an_invalid_index_is_dropped_then_rebuilt_without_a_cross_instance_lock():
+    # One server process: an INVALID index is a build that failed, never one in progress.
     conn = _FakePg(lock_ok=True, valid=False)
     SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
     kinds = [s.split()[0] for s in conn.statements]
-    assert "pg_try_advisory_lock" in conn.statements[0]
     assert kinds.index("DROP") < kinds.index("CREATE")
-    assert "pg_advisory_unlock" in conn.statements[-1]
+    assert not any("advisory" in x for x in conn.statements)
 
 
 def test_the_path_component_check_stands_on_its_own(tmp_path, repo, monkeypatch):

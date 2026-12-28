@@ -521,6 +521,9 @@ def _check_storable(repository, path: str) -> None:
     limit = getattr(repository, "max_path_bytes", None)
     if isinstance(limit, int) and len(path.encode("utf-8")) > limit:
         raise ToolError(f"Invalid path: '{path}' is longer than this server's database can hold ({limit} bytes)")
+    chars = getattr(repository, "max_path_chars", None)
+    if isinstance(chars, int) and len(path) > chars:
+        raise ToolError(f"Invalid path: '{path}' is longer than this server's database can hold ({chars} characters)")
 
 
 def _checked_path(path: str) -> str:

@@ -90,7 +90,11 @@ def _storable_path(repository, rel_path: str) -> bool:
     if getattr(repository, "pads_trailing_spaces", False) is True and rel_path.endswith(" "):
         return False
     limit = getattr(repository, "max_path_bytes", None)
-    return not (isinstance(limit, int) and len(rel_path.encode("utf-8")) > limit)
+    if isinstance(limit, int) and len(rel_path.encode("utf-8")) > limit:
+        return False
+    # A path column still VARCHAR(n) (not converted) holds n characters.
+    chars = getattr(repository, "max_path_chars", None)
+    return not (isinstance(chars, int) and len(rel_path) > chars)
 
 
 def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
@@ -266,8 +270,12 @@ class SyncServiceServicer:
                         file.startswith("._")):
                         continue
                     if not _storable_path(self.repository, file_rel):
-                        logger.warning(f"Skipping {file_rel!r}: a path ending in a space can't be told apart "
-                                       f"from the one without it in this database")
+                        logger.warning(f"Skipping {file_rel!r}: this database can't store the path "
+                                       f"(a trailing space it can't tell apart, or too long)")
+                        # Still there: what's known of it is kept -- never a tombstone for every device.
+                        known = metadata_files.get(file_rel)
+                        if known is not None:
+                            current_files[file_rel] = _meta_fields(known)
                         continue
                     entries.append((file_rel, os.path.join(root, file)))
 
@@ -782,10 +790,15 @@ class SyncServiceServicer:
                 if not current.get("is_deleted") and sent & had.get(path, set()):
                     conflicts.append(path)
 
-        # Never asked for as an upload: a path the store can't hold (refused by every writer).
-        rejected_paths = [p for p in need_upload if not _storable_path(self.repository, p)]
+        # Never asked for as an upload: a path any writer would refuse (not in normal form, inside a
+        # server temp dir or the marker itself, or one the store can't hold) -- reported instead.
+        def uploadable(p: str) -> bool:
+            return (_safe_rel_path(p) == p and writable_target(vault_path, p)
+                    and _storable_path(self.repository, p))
+
+        rejected_paths = [p for p in need_upload if not uploadable(p)]
         if rejected_paths:
-            need_upload = [p for p in need_upload if _storable_path(self.repository, p)]
+            need_upload = [p for p in need_upload if uploadable(p)]
         return wire_types.DeltaResponse(
             rejected_paths=rejected_paths,
             need_upload=need_upload,

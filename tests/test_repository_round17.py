@@ -87,23 +87,25 @@ class _FakePgConn:
 
         class R:
             def first(self_inner):
-                return (True,) if "pg_try_advisory_lock" in sql else None
+                return None
         return R()
 
 
 def test_the_postgres_index_upgrade_resets_lock_timeout_afterwards():
     conn = _FakePgConn()
     SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
-    # Reset before the connection goes back to the pool -- only the advisory unlock comes after it.
-    assert conn.statements[-2] == "RESET lock_timeout" and "pg_advisory_unlock" in conn.statements[-1]
+    # Reset last, before the connection goes back to the pool; no cross-instance lock.
+    assert conn.statements[-1] == "RESET lock_timeout"
+    assert not any("advisory" in x for x in conn.statements)
 
 
 def test_the_postgres_index_upgrade_resets_lock_timeout_even_when_the_build_fails():
     conn = _FakePgConn(fail_on="CREATE INDEX")
     with pytest.raises(RuntimeError):
         SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
-    # Reset before the connection goes back to the pool -- only the advisory unlock comes after it.
-    assert conn.statements[-2] == "RESET lock_timeout" and "pg_advisory_unlock" in conn.statements[-1]
+    # Reset last, before the connection goes back to the pool; no cross-instance lock.
+    assert conn.statements[-1] == "RESET lock_timeout"
+    assert not any("advisory" in x for x in conn.statements)
 
 
 # ─── 6. CUBRID: an existing index is recognized, not logged as a failure ───────────────────────

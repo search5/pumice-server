@@ -55,6 +55,12 @@ def test_non_sqlite_dialect_uses_pooled_engine_config_and_fails_to_connect():
 # again explicitly, exactly as a real restart against a real pre-existing old-schema database
 # would do.
 
+def _autoincrement_pk(r) -> str:
+    # The legacy-schema fixtures below are raw SQL: an auto-incrementing key in each dialect's own
+    # spelling, so the migration is checked on PostgreSQL too (FALSE, not 0, for booleans likewise).
+    return "SERIAL PRIMARY KEY" if r.engine.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+
 def test_init_db_migrates_legacy_tables_using_the_vault_owner_table():
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
     with r.engine.begin() as conn:
@@ -66,7 +72,7 @@ def test_init_db_migrates_legacy_tables_using_the_vault_owner_table():
             "content_hash VARCHAR(64) NOT NULL, is_deleted BOOLEAN NOT NULL, "
             "PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1000, 100, 'hash-a', 0)")
+        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1000, 100, 'hash-a', FALSE)")
 
         conn.exec_driver_sql("DROP TABLE published_files")
         conn.exec_driver_sql(
@@ -79,7 +85,7 @@ def test_init_db_migrates_legacy_tables_using_the_vault_owner_table():
         conn.exec_driver_sql("DROP TABLE file_history")
         conn.exec_driver_sql(
             "CREATE TABLE file_history ("
-            "history_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            f"history_id {_autoincrement_pk(r)}, "
             "vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) NOT NULL, "
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, "
             "content_hash VARCHAR(64) NOT NULL, backup_file_path VARCHAR(1024) NOT NULL, "
@@ -133,7 +139,7 @@ def test_init_db_migrates_file_metadata_to_blank_owner_when_no_vault_owner_table
             "content_hash VARCHAR(64) NOT NULL, is_deleted BOOLEAN NOT NULL, "
             "PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-2', 'b.md', 2000, 50, 'hash-b', 0)")
+        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-2', 'b.md', 2000, 50, 'hash-b', FALSE)")
 
     r.init_db()
 
@@ -190,7 +196,7 @@ def test_file_history_backfill_failure_is_caught_and_leaves_owner_username_unbac
         conn.exec_driver_sql("DROP TABLE file_history")
         conn.exec_driver_sql(
             "CREATE TABLE file_history ("
-            "history_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            f"history_id {_autoincrement_pk(r)}, "
             "vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) NOT NULL, "
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, "
             "content_hash VARCHAR(64) NOT NULL, backup_file_path VARCHAR(1024) NOT NULL, "
@@ -240,7 +246,7 @@ def test_file_metadata_recreate_failure_is_recovered_by_restoring_the_pre_migrat
             "content_hash VARCHAR(64) NOT NULL, is_deleted BOOLEAN NOT NULL, "
             "PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', 0)")
+        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', FALSE)")
 
     from sqlalchemy import insert as real_insert
 
@@ -324,7 +330,7 @@ def test_restore_table_backup_drops_a_partial_new_table_before_restoring_the_bac
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, content_hash VARCHAR(64) NOT NULL, "
             "is_deleted BOOLEAN NOT NULL, PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', 0)")
+        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', FALSE)")
         conn.exec_driver_sql("ALTER TABLE file_metadata RENAME TO file_metadata__migration_backup")
         # The "partial new table" -- empty, new (owner_username-first) schema, standing in for a
         # migration that created the replacement but never got to populate/finish it.

@@ -320,6 +320,11 @@ class McpResource(Resource):
         new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path, must_exist=False)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), new_path):
             raise ToolError(f"Invalid path: '{new_path}'")
+        # A file already there on disk (put there outside sync, not scanned yet) is never replaced --
+        # os.rename would overwrite it silently. The same file under another spelling (a case-only
+        # rename on a case-insensitive disk) is fine.
+        if os.path.exists(new_full_path) and not os.path.samefile(old_full_path, new_full_path):
+            raise ToolError(f"'{new_path}' already exists on disk -- rename_note refuses to overwrite it")
         os.makedirs(os.path.dirname(new_full_path), exist_ok=True)
         os.rename(old_full_path, new_full_path)
         backup_file_path = self._backup_vault_file(owner_username, vault_id, new_full_path)

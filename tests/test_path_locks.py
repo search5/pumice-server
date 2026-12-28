@@ -1,3 +1,4 @@
+import pytest
 """TDD for the shared vault write lock (pumice: conditional deletes).
 
 A conditional delete checks the file and then removes it; every other writer of the vault
@@ -184,8 +185,6 @@ class _FakePgConn:
 
         class R:
             def first(self_inner):
-                if "pg_try_advisory_lock" in sql:
-                    return (True,)  # this instance does the upgrade (see test_round18)
                 return None if valid is None else (valid,)
         return R()
 
@@ -545,6 +544,8 @@ def test_the_index_upgrade_on_other_databases_doesnt_rely_on_checkfirst(tmp_path
     from sqlalchemy import Index
     from pumice_server.repository import SqlAlchemyMetadataRepository
     url = f"sqlite:///{tmp_path / 'idx.db'}"
+    if SqlAlchemyMetadataRepository(url).engine.dialect.name != "sqlite":
+        pytest.skip("exercises the non-PostgreSQL index path on SQLite (the real-database run redirects it)")
     SqlAlchemyMetadataRepository(url).init_db()
     calls = []
     real_create = Index.create
@@ -569,6 +570,8 @@ def test_an_index_build_that_really_fails_is_logged_as_an_error(tmp_path, monkey
 
     import sqlite3
     db = tmp_path / "f.db"
+    if SqlAlchemyMetadataRepository(f"sqlite:///{db}").engine.dialect.name != "sqlite":
+        pytest.skip("drops the index through sqlite3 directly (the real-database run redirects it)")
     SqlAlchemyMetadataRepository(f"sqlite:///{db}").init_db()
     raw = sqlite3.connect(db)
     raw.execute("DROP INDEX idx_change_log_owner_vault_path")  # an upgrade: the table without it

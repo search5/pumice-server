@@ -38,17 +38,17 @@ def repo():
 
 
 class FakePG:
-    def __init__(self, deterministic=False, lock=True):
+    def __init__(self, deterministic=False, version=180004):
         self.deterministic = deterministic
-        self.lock = lock
+        self.version = version
         self.statements = []
 
     def execute(self, stmt, params=None):
         sql = str(stmt)
         self.statements.append(sql)
         rows = []
-        if "pg_try_advisory_lock" in sql:
-            rows = [(self.lock,)]
+        if "server_version_num" in sql:
+            rows = [(str(self.version),)]
         elif "pg_collation" in sql:
             rows = [(self.deterministic,)]
         elif sql.lstrip().upper().startswith("ALTER TABLE"):
@@ -60,22 +60,24 @@ class FakePG:
         return R()
 
 
-def test_postgres_upgrade_takes_an_advisory_lock_bounds_waits_and_resets(repo):
+def test_postgres_upgrade_bounds_waits_and_resets_without_a_cross_instance_lock(repo):
     conn = FakePG(deterministic=False)
     repo._upgrade_path_collations(conn, "postgresql", None)
     s = conn.statements
-    assert any("pg_try_advisory_lock" in x for x in s)
+    assert not any("advisory" in x for x in s)
     assert any(x.startswith("SET lock_timeout") for x in s)
-    assert any("RESET lock_timeout" in x for x in s)
-    assert any("pg_advisory_unlock" in x for x in s)
+    assert s[-1] == "RESET lock_timeout"
     assert any('COLLATE "C"' in x for x in s)
 
 
-def test_postgres_upgrade_skips_when_another_instance_holds_the_lock(repo):
-    conn = FakePG(deterministic=False, lock=False)
+def test_postgres_before_12_has_only_deterministic_collations(repo):
+    # pg_collation.collisdeterministic only exists from PostgreSQL 12 (nondeterministic
+    # collations came with it): before that, every collation compares exactly.
+    conn = FakePG(deterministic=False, version=110022)
     state = repo._upgrade_path_collations(conn, "postgresql", None)
+    assert not any("pg_collation" in x for x in conn.statements)
     assert not any(x.lstrip().upper().startswith("ALTER TABLE") for x in conn.statements)
-    assert not any(exact for exact, _ in state.values())
+    assert state and all(s == (True, False) for s in state.values())
 
 
 # ─── the repository's verdict, and degraded mode ─────────────────────────────────────────────
