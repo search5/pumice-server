@@ -288,7 +288,13 @@ class McpResource(Resource):
         stat = os.stat(final_path)
         modified_at_ms = int(stat.st_mtime * 1000)
         size_bytes = stat.st_size
-        backup_file_path = self._backup_vault_file(owner_username, vault_id, final_path)
+        # The disk already changed: a failed backup is logged, not fatal (as sync uploads do) --
+        # the metadata below still records the change.
+        try:
+            backup_file_path = self._backup_vault_file(owner_username, vault_id, final_path)
+        except OSError as backup_err:
+            logger.error(f"MCP: failed to back up {final_path}: {backup_err}")
+            backup_file_path = None
 
         return {"modified_at_ms": modified_at_ms, "size_bytes": size_bytes, "backup_file_path": backup_file_path}
 
@@ -343,7 +349,13 @@ class McpResource(Resource):
                 raise ToolError(f"'{new_path}' already exists on disk -- rename_note refuses to overwrite it")
         os.makedirs(os.path.dirname(new_full_path), exist_ok=True)
         os.rename(old_full_path, new_full_path)
-        backup_file_path = self._backup_vault_file(owner_username, vault_id, new_full_path)
+        # The disk already changed: a failed backup is logged, not fatal (as sync uploads do) --
+        # the metadata below still records the change.
+        try:
+            backup_file_path = self._backup_vault_file(owner_username, vault_id, new_full_path)
+        except OSError as backup_err:
+            logger.error(f"MCP: failed to back up {new_full_path}: {backup_err}")
+            backup_file_path = None
         return {"backup_file_path": backup_file_path}
 
     def _create_session(self, owner_username: str) -> _McpSession:

@@ -381,17 +381,18 @@ def _store_note(repository, owner_username: str, vault_id: str, path: str, raw: 
     with repository.batch() as batch:
         batch.save_one(owner_username, vault_id, path, meta)
         batch.record_change(owner_username, vault_id, path, meta)
-    repository.add_history(
-        owner_username=owner_username,
-        vault_id=vault_id,
-        path=path,
-        modified_at_ms=write_result["modified_at_ms"],
-        size_bytes=write_result["size_bytes"],
-        content_hash=content_hash,
-        backup_file_path=write_result.get("backup_file_path", ""),
-        device_name="MCP",
-        user_name=owner_username,
-    )
+    if write_result.get("backup_file_path"):  # none if the backup failed (logged, see the writer)
+        repository.add_history(
+            owner_username=owner_username,
+            vault_id=vault_id,
+            path=path,
+            modified_at_ms=write_result["modified_at_ms"],
+            size_bytes=write_result["size_bytes"],
+            content_hash=content_hash,
+            backup_file_path=write_result["backup_file_path"],
+            device_name="MCP",
+            user_name=owner_username,
+        )
 
     return {"path": path, "size_bytes": write_result["size_bytes"], "encrypted": encrypted}
 

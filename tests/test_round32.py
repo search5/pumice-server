@@ -399,3 +399,42 @@ def test_a_merge_base_is_only_ever_a_content_hash(tmp_path):
     good = "a" * 64
     open(os.path.join(base_dir, good), "wb").write(b"{}")
     assert servicer._load_merge_base("alice", "vault1", ".obsidian/bookmarks.json", good) == b"{}"
+
+
+# Round 43 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_long_device_name_doesnt_fail_the_history_insert():
+    r = _repo()
+    r.add_history(owner_username="alice", vault_id="v", path="a.md", modified_at_ms=1, size_bytes=1,
+                  content_hash="h", backup_file_path="/b", device_name="d" * 300, user_name="u" * 300)
+    [row] = r.get_history("alice", "v", "a.md")
+    assert row["device_name"] == "d" * 100 and row["user_name"] == "u" * 100
+
+
+def test_a_backup_never_copies_over_a_name_already_taken(tmp_path):
+    import pytest
+    import pumice_server.service as service_mod
+    src = tmp_path / "a.md"
+    src.write_text("new")
+    taken = tmp_path / "a.bak"
+    taken.write_text("an older version")
+    with pytest.raises(FileExistsError):
+        service_mod._backup_file(str(src), str(taken))
+    assert taken.read_text() == "an older version"
+
+
+def test_a_failed_upload_batch_leaves_no_backup(tmp_path, monkeypatch):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    before = set((tmp_path / "history").rglob("*.bak"))
+
+    def broken_batch():
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(r, "batch", broken_batch)
+    try:
+        servicer._write_pushed_file("alice", "vault1", "note.md", b"v2", 5,
+                                    __import__("hashlib").sha256(b"v2").hexdigest(), "dev", "user")
+    except Exception:
+        pass
+    assert set((tmp_path / "history").rglob("*.bak")) == before
