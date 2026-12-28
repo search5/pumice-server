@@ -89,14 +89,17 @@ CUBRID 서비스는 비어있는 상태로 시작합니다 -- 기존에 이미 �
 있으면 그 컬럼을 알려 주고 시작하지 않습니다. 이 스키마로의 업그레이드는 데이터를 한 번
 백업했다가 다시 넣는 것으로 합니다.
 
-- **PostgreSQL** -- 기존 DB를 `pg_dump --data-only`로 백업합니다. 빈 DB에서 이 버전을 한 번
-  시작해 스키마를 만든 뒤 멈추고, 백업을 넣습니다(`psql -d <새 DB> -f dump.sql`). 키 컬럼이 기본
+- **PostgreSQL** -- 기존 DB를 `pg_dump --data-only`로 백업합니다. 빈 DB에서
+  `uv run server --init-schema-only`로 이 버전의 스키마만 만듭니다(아무것도 넣지 않고 끝납니다.
+  `ADMIN_USER` 행도 만들지 않으므로 백업의 `users` 행과 겹치지 않습니다). 백업을 넣고
+  (`psql -d <새 DB> -f dump.sql`) 평소처럼 서버를 시작합니다. 키 컬럼이 기본
   정렬(결정적 정렬)이면 이미 정확히 비교하므로 그대로 시작됩니다. 비결정적 정렬(예: 대소문자를
   무시하는 ICU 정렬)일 때만 이 절차가 필요합니다.
 - **MySQL / MariaDB** -- utf8mb4 서버, 새 설치만 지원합니다. 이전 버전은 utf8mb4 서버에서 테이블을
   아예 만들지 못했으므로(기본키가 InnoDB 한도 3072바이트를 넘음) 업그레이드할 대상이 없습니다.
-- **CUBRID** -- 데이터만 내보냅니다(`cubrid unloaddb -d`). 빈 DB에서 이 버전을 한 번 시작해
-  스키마를 만든 뒤, 데이터를 넣습니다(`cubrid loaddb -d`).
+- **CUBRID** -- 데이터만 내보냅니다(`cubrid unloaddb -d`). 빈 DB에서
+  `uv run server --init-schema-only`로 스키마만 만들고, 데이터를 넣은 뒤(`cubrid loaddb -d`)
+  평소처럼 서버를 시작합니다.
 
 앞으로의 스키마 변경은 버전이 붙은 Alembic 마이그레이션으로 할 계획입니다.
 

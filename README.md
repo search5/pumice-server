@@ -86,15 +86,18 @@ server never converts an existing database in place: at startup it only checks t
 if one doesn't match, refuses to start and names the columns. Upgrading to this schema is a
 one-time backup and reload of the data:
 
-- **PostgreSQL** -- `pg_dump --data-only` the old database; start this version on an empty
-  database so it creates the schema (then stop it); load the dump (`psql -d <new> -f dump.sql`).
+- **PostgreSQL** -- `pg_dump --data-only` the old database; create this version's schema in an
+  empty database with `uv run server --init-schema-only` (it seeds nothing -- no `ADMIN_USER`
+  row that the dump's `users` rows would collide with -- and exits); load the dump
+  (`psql -d <new> -f dump.sql`); then start the server as usual.
   A database whose key columns use the default (deterministic) collation already compares exactly
   and starts as is; only a nondeterministic (e.g. case-insensitive ICU) collation needs this.
 - **MySQL / MariaDB** -- utf8mb4 servers only, new installs only. Older versions couldn't create
   their tables on a utf8mb4 server at all (the primary key was over InnoDB's 3072 bytes), so there
   is nothing to upgrade.
-- **CUBRID** -- unload the data only (`cubrid unloaddb -d`); start this version on an empty
-  database so it creates the schema; load the data (`cubrid loaddb -d`).
+- **CUBRID** -- unload the data only (`cubrid unloaddb -d`); create the schema in an empty
+  database with `uv run server --init-schema-only`; load the data (`cubrid loaddb -d`); then start
+  the server as usual.
 
 Future schema changes are planned as versioned Alembic migrations.
 
