@@ -44,7 +44,7 @@ MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
 
 
-from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, SHARED_TEMP_DIR, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
+from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
 TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
@@ -346,9 +346,10 @@ class SyncServiceServicer:
                     if known is not None:
                         current_files[file_rel] = _meta_fields(known)
             for path, known in metadata_files.items():
-                # Still on disk: kept as known. Gone: the ordinary missing-file tombstone below.
+                # Still a file on disk: kept as known. Gone (or now a folder): the ordinary
+                # missing-file tombstone below.
                 if (path not in current_files and _scan_excluded(path)
-                        and os.path.lexists(os.path.join(vault_path, path))):
+                        and os.path.isfile(os.path.join(vault_path, path))):
                     current_files[path] = _meta_fields(known)
             for folder in unlisted:
                 if not folder:
@@ -1479,37 +1480,27 @@ class SyncServiceServicer:
                 # half way through (a live row for a file the rmtree removes).
                 with path_locks.vault_lock(owner_username, request.vault_id):
                     try:
-                        # The vault's folder out of the way first (one rename into the server's
-                        # temp folder, same filesystem): if that fails nothing is deleted; once it's
-                        # done no scan finds a half-removed vault's files and takes them for new
-                        # ones, whatever its removal below leaves behind.
-                        doomed = None
-                        if os.path.exists(vault_path):
-                            temp_root = os.path.join(self.vaults_dir, SHARED_TEMP_DIR)
-                            os.makedirs(temp_root, exist_ok=True)
-                            doomed = os.path.join(temp_root, f"purge-{secrets.token_hex(8)}")
-                            os.rename(vault_path, doomed)
-                        try:
-                            backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
-                        except Exception:
-                            if doomed is not None:
-                                os.rename(doomed, vault_path)  # rows kept: so is the folder
-                            raise
+                        backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
                         for backup_path in backup_paths:
                             try:
                                 if os.path.exists(backup_path):
                                     os.remove(backup_path)
                             except Exception as backup_err:
                                 logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
-                        def log_leftover(_func, path, exc_info):
-                            logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path}: {exc_info[1]}")
 
-                        if doomed is not None:
-                            shutil.rmtree(doomed, onerror=log_leftover)  # what it leaves stays there, outside every vault (logged)
-                        # Every bookmarks/community-plugins version kept as a merge base: the vault's data too.
-                        merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
-                        if os.path.isdir(merge_bases):
-                            shutil.rmtree(merge_bases, onerror=log_leftover)
+                        def log_leftover(_func, path, exc_info):
+                            if not issubclass(exc_info[0], FileNotFoundError):
+                                logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path}: {exc_info[1]}")
+
+                        try:
+                            if os.path.exists(vault_path):
+                                shutil.rmtree(vault_path, onerror=log_leftover)
+                        finally:
+                            # Every bookmarks/community-plugins version kept as a merge base: the
+                            # vault's data too, removed even if the folder above wasn't fully.
+                            merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
+                            if os.path.isdir(merge_bases):
+                                shutil.rmtree(merge_bases, onerror=log_leftover)
                     finally:
                         # Once it's done (or failed half way): a walk that began meanwhile saw the
                         # old count, so its save re-checks the files it found.
