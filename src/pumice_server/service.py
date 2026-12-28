@@ -11,6 +11,7 @@ import hashlib
 import logging
 import secrets
 import threading
+import unicodedata
 from typing import Dict, Optional
 from urllib.parse import unquote
 
@@ -224,18 +225,21 @@ class SyncServiceServicer:
         return (owner_hint if owner_hint else device["username"]), device["username"]
 
     def _same_folder_vault(self, owner_username: str, vault_id: str) -> Optional[str]:
-        # Another vault of the owner whose folder is this one's (ids differing only in case, on a
-        # case-insensitive disk), or None.
-        mine = os.path.join(self.vaults_dir, owner_username, vault_id)
-        for other in self.repository.owner_vault_ids(owner_username):
-            if other == vault_id or other.casefold() != vault_id.casefold():
+        # Another vault (any owner's) whose folder is this one's on this disk, or None: owner or
+        # vault names that differ only in case or Unicode normalization, on a disk that ignores
+        # those (macOS, Windows). Named candidates first, then the disk decides (samefile).
+        def fold(name: str) -> str:
+            return unicodedata.normalize("NFC", name).casefold()
+
+        mine = (fold(owner_username), fold(vault_id))
+        for other_owner, other_vault in self.repository.all_vault_keys():
+            if (other_owner, other_vault) == (owner_username, vault_id) or (fold(other_owner), fold(other_vault)) != mine:
                 continue
-            theirs = os.path.join(self.vaults_dir, owner_username, other)
-            for a, b in ((mine, theirs), (os.path.join(self.data_dir, "history", owner_username, vault_id),
-                                          os.path.join(self.data_dir, "history", owner_username, other))):
+            for root in (self.vaults_dir, os.path.join(self.data_dir, "history")):
                 try:
-                    if os.path.samefile(a, b):
-                        return other
+                    if os.path.samefile(os.path.join(root, owner_username, vault_id),
+                                        os.path.join(root, other_owner, other_vault)):
+                        return f"{other_owner}/{other_vault}"
                 except OSError:
                     pass
         return None
@@ -876,8 +880,8 @@ class SyncServiceServicer:
                             # path with no recorded change at all (e.g. one predating the journal).
                             allowed = path_change_ids.get(path, 0) <= synced_change_id
                         if not allowed:
-                            # What's there now (an upload can have landed since the scan), read
-                            # under the path's lock -- not the scan's view of it.
+                            # What's there now (an upload can have landed since the scan) is read
+                            # after the loop, lock-free (see _current_metas) -- not the scan's view.
                             denied.append(path)
                             continue
                     # The check above used this Delta's scan; the delete re-checks the file itself,
@@ -1599,16 +1603,18 @@ class SyncServiceServicer:
                 # A collaborator syncs a shared vault; only its owner can wipe it.
                 return wire_types.PurgeResponse(ok=False, error="Only the vault's owner can purge it")
             vault_path = self._get_vault_path(owner_username, request.vault_id)
-            twin = await asyncio.to_thread(self._same_folder_vault, owner_username, request.vault_id)
-            if twin:
-                # A case-insensitive disk: both vaults' folders are one; wiping it would take the other's.
-                return wire_types.PurgeResponse(
-                    ok=False, error=f"Vault '{request.vault_id}' shares its folder with '{twin}' on this disk; not purged")
+            twin_found = []
 
             def purge_locked():
                 # Under the vault lock, like the scan's save: no upload, delete or restore lands
                 # half way through (a live row for a file the rmtree removes).
                 with path_locks.vault_lock(owner_username, request.vault_id):
+                    # Right before anything is removed: a folder another vault shares (a disk that
+                    # ignores case or normalization) is never wiped with this one's.
+                    twin = self._same_folder_vault(owner_username, request.vault_id)
+                    if twin:
+                        twin_found.append(twin)
+                        return
                     try:
                         backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
                         for backup_path in backup_paths:
@@ -1641,6 +1647,9 @@ class SyncServiceServicer:
                         self._purge_generation[key] = self._purge_generation.get(key, 0) + 1
 
             await vault_slots.run_for_vault(owner_username, request.vault_id, purge_locked)
+            if twin_found:
+                return wire_types.PurgeResponse(
+                    ok=False, error=f"Vault '{request.vault_id}' shares its folder with '{twin_found[0]}' on this disk; not purged")
 
             logger.info(f"Vault purged: owner={owner_username}, vault={request.vault_id}")
             return wire_types.PurgeResponse(ok=True)
