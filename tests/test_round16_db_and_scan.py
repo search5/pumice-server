@@ -52,34 +52,6 @@ def _accentless(a, b):
     return (fa > fb) - (fa < fb)
 
 
-def test_latest_change_ids_follow_the_databases_own_path_equality(tmp_path):
-    # Like MySQL's default accent- and case-insensitive collation: 'cafe.md' and 'café.md' are one
-    # key. Whatever spelling the database hands back, the requested path must get the highest id.
-    db_file = tmp_path / "ci.db"
-
-    def register(dbapi_conn, _):
-        dbapi_conn.create_collation("accentless", _accentless)
-
-    raw = sqlite3.connect(db_file)
-    raw.create_collation("accentless", _accentless)
-    raw.execute(
-        "CREATE TABLE vault_change_log (change_id INTEGER PRIMARY KEY AUTOINCREMENT, owner_username VARCHAR(100) NOT NULL, "
-        "vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) COLLATE accentless NOT NULL, content_hash VARCHAR(64) NOT NULL, "
-        "size_bytes BIGINT NOT NULL, modified_at_ms BIGINT NOT NULL, is_deleted BOOLEAN NOT NULL, recorded_at_ms BIGINT NOT NULL)"
-    )
-    raw.commit()
-    raw.close()
-    r = SqlAlchemyMetadataRepository(f"sqlite:///{db_file}")
-    event.listen(r.engine, "connect", register)
-    r.engine.dispose()  # connections opened before the listener lack the collation
-    r.init_db()
-    r.record_change("alice", "v", "café.md", _meta("café.md", "edited-by-b"))
-    r.record_change("alice", "v", "cafe.md", _meta("cafe.md", "an-old-other-note", deleted=True))
-    ids = r.get_paths_latest_change_ids("alice", "v", ["café.md", "CAFE.md", "never.md"])
-    latest = r.get_latest_change_id("alice", "v")
-    assert ids == {"café.md": latest, "CAFE.md": latest}
-
-
 def test_latest_change_ids_keyed_by_the_requested_spelling(repo):
     repo.record_change("alice", "v", "a.md", _meta("a.md", "h"))
     repo.record_change("alice", "v", "b.md", _meta("b.md", "h"))

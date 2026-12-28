@@ -291,36 +291,6 @@ def test_the_postgres_index_check_is_scoped_to_the_current_schema():
     assert any("to_regclass" in s for s in conn.statements)
 
 
-class _CaseInsensitiveRepository(FakeRepository):
-    # Like MySQL's default *_ci collation: "Note.md" and "note.md" are one key.
-    def _k(self, path):
-        return path.casefold()
-
-    def seed_file(self, owner, vault, path, **kw):
-        super().seed_file(owner, vault, path, **kw)
-        files = self._files[(owner, vault)]
-        files[self._k(path)] = files.pop(path)
-
-    def load_one(self, owner, vault, path):
-        return self._files.get((owner, vault), {}).get(self._k(path))
-
-    def save_one(self, owner, vault, path, meta):
-        self._files.setdefault((owner, vault), {})[self._k(path)] = dict(meta)
-
-    def migrate_history_on_rename(self, owner, vault, old_path, new_path):
-        files = self._files.get((owner, vault), {})
-        row = files.pop(self._k(old_path), None)
-        if row is not None:
-            files[self._k(new_path)] = dict(row, path=new_path)
-
-
-def test_a_case_only_mcp_rename_on_a_case_insensitive_database_keeps_the_note_live():
-    repo = _CaseInsensitiveRepository()
-    repo.seed_file("alice", "vault1", "Note.md", modified_at_ms=1, size_bytes=1, content_hash="h")
-    rename_note(repo, "alice", "vault1", "Note.md", "note.md", move_file=lambda *_: {})
-    assert repo.load_one("alice", "vault1", "note.md")["is_deleted"] is False
-
-
 def test_mcp_note_paths_are_normalized_and_checked():
     import pytest
     from pumice_server.mcp_tools import ToolError

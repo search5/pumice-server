@@ -5,7 +5,6 @@ import json
 import logging
 import re
 import time
-import unicodedata
 import uuid
 from typing import Callable, Dict, Any, Optional
 
@@ -14,7 +13,10 @@ from sqlalchemy import (
     BigInteger, Integer, String, Boolean, Text,
     select, insert, update, delete, func, true, false, text,
 )
+from sqlalchemy.dialects import mysql as mysql_types, postgresql as pg_types
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.types import VARCHAR
 
 from .vault_paths import is_reserved_owner_name
 
@@ -23,25 +25,37 @@ from .vault_paths import is_reserved_owner_name
 _PG_INDEX_UPGRADE_LOCK = 0x70756D69
 
 
-def make_path_key(case_insensitive: bool, accent_insensitive: bool, pad_space: bool) -> Optional[Callable[[str], str]]:
-    """A Python key for path strings that compares like a database collation does: None for an
-    exact (binary) collation, else a function mapping every collation-equal spelling to one key
-    -- case folded, accents and Unicode normal forms unified, trailing spaces dropped, as the
-    collation says."""
-    if not (case_insensitive or accent_insensitive or pad_space):
-        return None
+# Path keys compare exactly -- byte for byte, as on disk and in Python -- on every database: each
+# path column gets an exact (binary) collation (see _path_type), and an existing database is
+# converted at startup (_upgrade_path_collations). Nothing then has to guess how a collation folds
+# two spellings together. Where the exact collation available still compares space-padded (PAD
+# SPACE: 'a.md' = 'a.md '), paths ending in a space are refused (pads_trailing_spaces).
+PATH_COLUMNS = (
+    ("file_metadata", "path"),
+    ("file_history", "path"),
+    ("file_history", "related_path"),
+    ("vault_change_log", "path"),
+    ("published_files", "path"),
+    ("published_file_aliases", "alias_path"),
+    ("published_file_aliases", "path"),
+)
+PATH_LENGTH = 500
+_CUBRID_EXACT_COLLATION = "utf8_bin"
 
-    def key(path: str) -> str:
-        s = unicodedata.normalize("NFC", path)
-        if accent_insensitive:
-            s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
-        if case_insensitive:
-            s = s.casefold()
-        if pad_space:
-            s = s.rstrip(" ")
-        return s
 
-    return key
+class _CubridExactVarchar(VARCHAR):
+    """VARCHAR with CUBRID's binary collation (the generic compiler would quote the name)."""
+
+
+@compiles(_CubridExactVarchar, "cubrid")
+def _compile_cubrid_exact_varchar(type_, compiler, **kw):
+    return f"VARCHAR({type_.length}) COLLATE {_CUBRID_EXACT_COLLATION}"
+
+
+@compiles(_CubridExactVarchar)
+def _compile_cubrid_exact_varchar_default(type_, compiler, **kw):
+    return f"VARCHAR({type_.length})"
+
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +162,10 @@ class MetadataRepository(ABC):
     # vault-relative path (absolute), and not "" (CUBRID with Oracle-style empty strings stores ''
     # as NULL; a PAD SPACE collation equals '' to '   ').
     JOURNAL_BASELINE_PATH = "/"
+
+    # Whether the database's exact path collation still compares space-padded ('a.md' = 'a.md '):
+    # then a path ending in a space is refused by every writer (see service._storable_path).
+    pads_trailing_spaces = False
 
     @abstractmethod
     def record_journal_baseline(self, owner_username: str, vault_id: str) -> None:
@@ -365,70 +383,106 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # CUBRID (oracle_style_empty_string=yes) stores '' as NULL, which a NOT NULL column refuses:
         # there an empty string is written as this sentinel and read back as '' (see _enc/_dec).
         self._empty_sentinel = self._empty_sentinel_for(self._dialect_name)
-        self._path_key: Optional[Callable[[str], str]] = None
+        self._mysql_path_collation, mysql_pads = "utf8mb4_0900_bin", False
+        if self._dialect_name in ("mysql", "mariadb"):
+            try:
+                with self.engine.connect() as conn:
+                    self._mysql_path_collation, mysql_pads = self._mysql_exact_collation(conn)
+            except Exception as e:
+                logger.error(f"Could not choose the exact path collation ({e}); using utf8mb4_bin")
+                self._mysql_path_collation, mysql_pads = "utf8mb4_bin", True
+        # Where even the exact collation compares space-padded, a path ending in a space would be
+        # the same key as the one without it: such paths are refused (service/MCP writers, scan).
+        self.pads_trailing_spaces = mysql_pads if self._dialect_name in ("mysql", "mariadb") else self._pads_for(self._dialect_name)
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
-        self._init_path_key()
-
-    # MySQL/MariaDB's default collations: case- and trailing-space-insensitive (the fallback when
-    # the actual collation can't be read).
-    _DEFAULT_FOLDING_KEY = staticmethod(make_path_key(True, False, True))
-
-    def _init_path_key(self) -> None:
-        if self._dialect_name not in ("mysql", "mariadb"):
-            self._path_key = None
-            return
-        try:
-            with self.engine.connect() as conn:
-                self._path_key = self._probe_path_key(conn)
-        except Exception as e:
-            logger.warning(f"Could not read the path collation ({e}); assuming the default (case/space-insensitive)")
-            self._path_key = self._DEFAULT_FOLDING_KEY
-
-    def _probe_path_key(self, conn) -> Optional[Callable[[str], str]]:
-        try:
-            return self._path_key_from_collation(conn)
-        except Exception as e:
-            logger.warning(f"Could not probe the path collation ({e}); assuming the default (case/space-insensitive)")
-            return self._DEFAULT_FOLDING_KEY
 
     @staticmethod
-    def _path_key_from_collation(conn) -> Optional[Callable[[str], str]]:
-        """Reads file_metadata.path's collation and asks the database how it compares: case,
-        accents, trailing spaces. The collation name only goes into SQL after a strict check."""
-        name = conn.execute(text(
-            "SELECT COLLATION_NAME FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'file_metadata' AND COLUMN_NAME = 'path'"
-        )).scalar()
-        if not name or not re.fullmatch(r"[A-Za-z0-9_]+", name):
-            raise ValueError(f"unexpected collation name {name!r}")
-        cs = name.split("_", 1)[0]
-        row = conn.execute(text(
-            f"SELECT _{cs}'A' = _{cs}'a' COLLATE {name}, "
-            f"_{cs}'e' = _{cs}'\u00e9' COLLATE {name}, "
-            f"_{cs}'a' = _{cs}'a ' COLLATE {name}"
-        )).first()
-        if row is None:
-            raise ValueError("no answer from the collation probe")
-        return make_path_key(bool(row[0]), bool(row[1]), bool(row[2]))
+    def _mysql_exact_collation(conn):
+        """The exact collation to use for paths on MySQL/MariaDB, and whether it pads: a NO PAD
+        binary one where the server has it (MySQL 8 utf8mb4_0900_bin, MariaDB utf8mb4_nopad_bin),
+        else utf8mb4_bin, which compares trailing spaces away (PAD SPACE)."""
+        for name, pads in (("utf8mb4_0900_bin", False), ("utf8mb4_nopad_bin", False)):
+            if conn.execute(text("SELECT COLLATION_NAME FROM information_schema.COLLATIONS WHERE COLLATION_NAME = :name"),
+                            {"name": name}).first() is not None:
+                return name, pads
+        return "utf8mb4_bin", True
 
-    @property
-    def path_key(self) -> Optional[Callable[[str], str]]:
-        """How this database compares path keys (see make_path_key): None where it compares them
-        exactly. Two disk spellings with one key are one metadata row."""
-        return self._path_key
+    @staticmethod
+    def _pads_for(dialect_name: str) -> bool:
+        # PostgreSQL "C" and SQLite's BINARY compare trailing spaces like any character. CUBRID's
+        # utf8_bin compares VARCHAR space-padded (trailing spaces ignored), as its CHAR does.
+        return dialect_name == "cubrid"
+
+    def _run_path_collation_upgrade(self) -> None:
+        if self._dialect_name not in ("mysql", "mariadb", "postgresql", "cubrid"):
+            return  # SQLite compares exactly (BINARY) already
+        target = self._mysql_path_collation if self._dialect_name in ("mysql", "mariadb") else (
+            _CUBRID_EXACT_COLLATION if self._dialect_name == "cubrid" else "C")
+        try:
+            with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                self._upgrade_path_collations(conn, self._dialect_name, target)
+        except Exception as e:  # startup goes on, but visibly
+            logger.error(f"Could not check the path columns' collation: {e}")
+
+    def _upgrade_path_collations(self, conn, dialect_name: str, target: Optional[str]) -> None:
+        """Converts each path column of an existing database to the exact collation, one column at a
+        time. Under a case-insensitive (or otherwise folding) collation no two rows can have keys
+        that differ only in spelling -- the database treated them as one -- so moving to an exact
+        collation can never make two rows collide on a key."""
+        cubrid_columns: Dict[str, Dict[str, tuple]] = {}
+        for table, column in PATH_COLUMNS:
+            try:
+                if dialect_name in ("mysql", "mariadb"):
+                    row = conn.execute(text(
+                        "SELECT COLLATION_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
+                    ), {"t": table, "c": column}).first()
+                    if row is None or row[0] == target:
+                        continue
+                    null = "NULL" if row[1] == "YES" else "NOT NULL"
+                    ddl = (f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` VARCHAR({PATH_LENGTH}) "
+                           f"CHARACTER SET utf8mb4 COLLATE {target} {null}")
+                elif dialect_name == "postgresql":
+                    # A deterministic collation (every built-in or libc one) already compares
+                    # exactly: equal means byte-equal. Only a nondeterministic ICU collation folds.
+                    row = conn.execute(text(
+                        "SELECT co.collisdeterministic FROM pg_attribute a "
+                        "JOIN pg_collation co ON co.oid = a.attcollation "
+                        "WHERE a.attrelid = to_regclass(:t) AND a.attname = :c"
+                    ), {"t": table, "c": column}).first()
+                    if row is None or row[0]:
+                        continue
+                    ddl = f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE VARCHAR({PATH_LENGTH}) COLLATE "C"'
+                else:  # cubrid
+                    if table not in cubrid_columns:
+                        rows = conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall()
+                        # Field, Type, Collation, Null, ...
+                        cubrid_columns[table] = {r[0]: (r[2], r[3]) for r in rows}
+                    info = cubrid_columns[table].get(column)
+                    if info is None or info[0] == target:
+                        continue
+                    null = "" if info[1] == "YES" else " NOT NULL"
+                    ddl = f'ALTER TABLE "{table}" MODIFY "{column}" VARCHAR({PATH_LENGTH}) COLLATE {target}{null}'
+                started = time.monotonic()
+                logger.info(f"Converting {table}.{column} to the exact path collation ({target or 'C'})")
+                conn.execute(text(ddl))
+                logger.info(f"Converted {table}.{column} in {time.monotonic() - started:.1f}s")
+            except Exception as e:  # the other columns still go; startup goes on
+                logger.error(f"Could not convert {table}.{column} to the exact path collation: {e}")
+
+    def _path_type(self, length: int = PATH_LENGTH):
+        return (String(length)
+                .with_variant(mysql_types.VARCHAR(length, charset="utf8mb4", collation=self._mysql_path_collation), "mysql", "mariadb")
+                .with_variant(pg_types.VARCHAR(length, collation="C"), "postgresql")
+                .with_variant(_CubridExactVarchar(length), "cubrid"))
 
     @staticmethod
     def _empty_sentinel_for(dialect_name: str) -> Optional[str]:
         # A control character (unit separator): never in a content hash, a path, a device or user
         # name -- unlike "-", which a device name can be.
         return "\x1f" if dialect_name == "cubrid" else None
-
-    @property
-    def path_keys_fold(self) -> bool:
-        """Whether two different spellings can be one path key here (see path_key)."""
-        return self._path_key is not None
 
     def _enc(self, value):
         return self._empty_sentinel if (self._empty_sentinel is not None and value == "") else value
@@ -488,7 +542,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         self._file_metadata = Table("file_metadata", self._meta,
             Column("owner_username", String(100), primary_key=True),
             Column("vault_id", String(255), primary_key=True),
-            Column("path", String(500), primary_key=True),
+            Column("path", self._path_type(), primary_key=True),
             Column("modified_at_ms", BigInteger, nullable=False),
             Column("size_bytes", BigInteger, nullable=False),
             Column("content_hash", String(64), nullable=False),
@@ -499,7 +553,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             Column("history_id", Integer, primary_key=True, autoincrement=True),
             Column("owner_username", String(100), nullable=False, default=""),
             Column("vault_id", String(255), nullable=False),
-            Column("path", String(500), nullable=False),
+            Column("path", self._path_type(), nullable=False),
             Column("modified_at_ms", BigInteger, nullable=False),
             Column("size_bytes", BigInteger, nullable=False),
             Column("content_hash", String(64), nullable=False),
@@ -507,7 +561,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             Column("device_name", String(100), nullable=False, default=""),
             Column("user_name", String(100), nullable=False, default=""),
             Column("deleted", Boolean, nullable=False, default=False),
-            Column("related_path", String(500), nullable=True),
+            Column("related_path", self._path_type(), nullable=True),
         )
         Index("idx_history_owner_vault_path", self._file_history.c.owner_username,
               self._file_history.c.vault_id, self._file_history.c.path)
@@ -524,7 +578,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             Column("change_id", Integer, primary_key=True, autoincrement=True),
             Column("owner_username", String(100), nullable=False),
             Column("vault_id", String(255), nullable=False),
-            Column("path", String(500), nullable=False),
+            Column("path", self._path_type(), nullable=False),
             Column("content_hash", String(64), nullable=False),
             Column("size_bytes", BigInteger, nullable=False),
             Column("modified_at_ms", BigInteger, nullable=False),
@@ -541,7 +595,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         self._published_files = Table("published_files", self._meta,
             Column("owner_username", String(100), primary_key=True),
             Column("vault_id", String(255), primary_key=True),
-            Column("path", String(500), primary_key=True),
+            Column("path", self._path_type(), primary_key=True),
             Column("content_hash", String(64), nullable=False),
             # permalink: mirrors real Obsidian Publish's frontmatter `permalink` override (see
             # 19_permalink_지원.md, pumice repo). Nullable -- most files don't set one.
@@ -667,8 +721,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         self._published_file_aliases = Table("published_file_aliases", self._meta,
             Column("owner_username", String(100), primary_key=True),
             Column("vault_id", String(255), primary_key=True),
-            Column("alias_path", String(500), primary_key=True),
-            Column("path", String(500), nullable=False),
+            Column("alias_path", self._path_type(), primary_key=True),
+            Column("path", self._path_type(), nullable=False),
         )
 
         # Custom domains (see 26_커스텀_도메인_지원.md, pumice repo) -- hostname is the PK
@@ -694,6 +748,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # to happen first to guarantee file_history and the other untouched tables exist, and the
         # migration step below handles file_metadata/published_files on its own.
         self._meta.create_all(self.engine)
+        # create_all() doesn't change a table that already exists: an older database's path columns
+        # get their exact collation here.
+        self._run_path_collation_upgrade()
         # create_all() doesn't add an index to a table that already exists.
         try:
             # On a fresh install create_all() above already built it (an empty table). On an
@@ -988,49 +1045,19 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return int(result or 0)
 
     def get_paths_latest_change_ids(self, owner_username: str, vault_id: str, paths: list) -> Dict[str, int]:
-        # Keyed by the spelling asked for. One grouped query (chunked) for all of them. Where the
-        # database compares paths exactly, a row comes back under the very spelling asked for.
-        # Where its collation folds spellings together (path_key: case, accents, trailing spaces
-        # -- MySQL/MariaDB), the rows come back under any equal spelling: each requested path gets
-        # the highest id among rows with its key (only ever more conservative). A row whose key
-        # matches no requested path means the collation folds wider than the key does: then the
-        # unplaced paths are looked up one by one with the database's own equality.
+        # Keyed by the spelling asked for; one grouped query per chunk. Path keys compare exactly
+        # on every database (see PATH_COLUMNS), so a row comes back under the very spelling asked for.
         if not paths:
             return {}
         wanted = list(dict.fromkeys(paths))
-        key = self.path_key
         out: Dict[str, int] = {}
         with self.engine.connect() as conn:
-            unmatched = []
-            stray = False
             for i in range(0, len(wanted), 500):
                 chunk = wanted[i:i + 500]
                 rows = self._grouped_latest_rows(conn, owner_username, vault_id, chunk)
-                if key is None:
-                    requested = set(chunk)
-                    stray = stray or any(p not in requested for p in rows)
-                    for p in chunk:
-                        if p in rows:
-                            out[p] = rows[p]
-                        else:
-                            unmatched.append(p)
-                    continue
-                by_key: Dict[str, int] = {}
-                for p, change_id in rows.items():
-                    k = key(p)
-                    by_key[k] = max(by_key.get(k, 0), change_id)
-                requested_keys = {key(p) for p in chunk}
-                stray = stray or any(k not in requested_keys for k in by_key)
                 for p in chunk:
-                    if key(p) in by_key:
-                        out[p] = by_key[key(p)]
-                    else:
-                        unmatched.append(p)
-            if unmatched and stray:
-                for p in unmatched:
-                    change_id = self._latest_change_id_for(conn, owner_username, vault_id, p)
-                    if change_id is not None:
-                        out[p] = change_id
+                    if p in rows:
+                        out[p] = rows[p]
         return out
 
     def _grouped_latest_rows(self, conn, owner_username: str, vault_id: str, paths: list) -> Dict[str, int]:
@@ -1042,16 +1069,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ).group_by(self._vault_change_log.c.path)
         ).fetchall()
         return {path: int(change_id) for path, change_id in rows}
-
-    def _latest_change_id_for(self, conn, owner_username: str, vault_id: str, path: str) -> Optional[int]:
-        change_id = conn.execute(
-            select(func.max(self._vault_change_log.c.change_id)).where(
-                self._vault_change_log.c.owner_username == owner_username,
-                self._vault_change_log.c.vault_id == vault_id,
-                self._vault_change_log.c.path == path,
-            )
-        ).scalar()
-        return int(change_id) if change_id is not None else None
 
     # A row marking where a vault's journal starts (see record_journal_baseline): not a change to
     # any file, never sent to a client catching up. See MetadataRepository for why "/".
