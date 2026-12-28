@@ -1,4 +1,6 @@
 import asyncio
+import contextvars
+import functools
 import os
 import posixpath
 import re
@@ -607,7 +609,19 @@ class SyncServiceServicer:
         # checked anyway; if it's off, the id from before the scan (erring low only makes a later
         # delete more conservative).
         # The walk (long: reads and hashes) outside the vault's thread slots; only the locked save in one.
-        walk = await asyncio.to_thread(self._scan_walk, vault_path, owner_username, request.vault_id)
+        loop = asyncio.get_running_loop()
+        walk_future = loop.run_in_executor(
+            None, functools.partial(contextvars.copy_context().run, self._scan_walk,
+                                    vault_path, owner_username, request.vault_id))
+        try:
+            walk = await asyncio.shield(walk_future)
+        except asyncio.CancelledError:
+            # The walk thread runs on: its first-scan backups, once it's done, have no save.
+            def discard_when_walked(f):
+                if not f.cancelled() and f.exception() is None:
+                    loop.run_in_executor(None, self._discard_first_scan, f.result())
+            walk_future.add_done_callback(discard_when_walked)
+            raise
         # Who owns the walk's first-scan backups: the save thread (it consumes them, or removes
         # them if it fails) or, if this request ends before that thread starts (cancelled while
         # queued for its slot or for an executor thread), the request here -- and then the thread,
@@ -1369,7 +1383,8 @@ class SyncServiceServicer:
                 device_name = unquote(client_metadata.get("x-device-name", "Unknown Device"))
                 user_name = unquote(client_metadata.get("x-user-name", "Unknown User"))
 
-                self.repository.add_history(
+                await asyncio.to_thread(
+                    self.repository.add_history,
                     owner_username=owner_username,
                     vault_id=request.vault_id,
                     path=target_path,

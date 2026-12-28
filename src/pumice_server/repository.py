@@ -473,8 +473,10 @@ def _sqlite_file_setup(engine) -> None:
         dbapi_connection.isolation_level = None
         cursor = dbapi_connection.cursor()
         try:
-            cursor.execute("PRAGMA journal_mode=WAL")
+            # The wait first: switching to WAL can itself meet a brief lock (another connection's
+            # checkpoint as it closes).
             cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            cursor.execute("PRAGMA journal_mode=WAL")
         finally:
             cursor.close()
 
@@ -503,7 +505,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         elif dialect == "sqlite":
             self.engine = create_engine(
                 connection_url,
-                connect_args={"check_same_thread": False},
+                connect_args={"check_same_thread": False, "timeout": SQLITE_BUSY_TIMEOUT_MS / 1000},
                 # A fresh connection per use (opening a SQLite file is cheap): no pool limit for a
                 # waiting writer to exhaust, so a read never queues behind one.
                 poolclass=NullPool,
@@ -543,8 +545,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     _UPGRADE_PROCEDURE = (
         "This version compares key columns exactly and doesn't convert an existing database in "
         "place. Upgrade once: back up the data only (PostgreSQL: pg_dump --data-only; CUBRID: "
-        "unloaddb -d), create an empty database, start this version on it so it creates the schema, "
-        "then load the data (see the README, \"Upgrading\")."
+        "unloaddb -d), create an empty database, create the schema with `uv run server "
+        "--init-schema-only` (a normal start would add the admin user, which the backup's users "
+        "rows then collide with), load the data, then start as usual (see the README, \"Upgrading\")."
     )
 
     def _check_key_columns(self) -> None:

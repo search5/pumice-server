@@ -56,7 +56,8 @@ def prepare(args, repository) -> bool:
         if not created:
             logger.error(
                 f"Could not create the admin user '{admin_user}': ADMIN_USER must be a plain name "
-                "(no '/', '\\', '.', '..', NUL, trailing space or reserved name). Fix it in .env and restart."
+                "(not '.' or '..', no path separator or NUL, not a reserved name; on CUBRID also no "
+                "trailing space). Fix it in .env and restart."
             )
             sys.exit(1)
         logger.info(f"Initialized admin user '{admin_user}' in database.")
