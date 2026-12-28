@@ -223,3 +223,38 @@ def test_downloads_refuse_a_temp_folder_named_in_another_case(tmp_path):
     d.mkdir()
     (d / ".pumice-owned").write_text("")
     assert is_server_temp_dir(str(d))
+
+
+# Round 39 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_delete_whose_history_fails_keeps_the_backup(tmp_path, monkeypatch):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    before = set((tmp_path / "history").rglob("*.bak"))
+    real_batch = r.batch
+
+    class FailingHistory:
+        def __init__(self):
+            self._cm = real_batch()
+
+        def __enter__(self):
+            b = self._cm.__enter__()
+
+            def boom(**k):
+                raise RuntimeError("db blip")
+            b.add_history = boom
+            return b
+
+        def __exit__(self, *a):
+            return self._cm.__exit__(*a)
+
+    from test_service_conditional_delete import delta, tombstone
+    import hashlib
+    h = hashlib.sha256(b"server version").hexdigest()
+    monkeypatch.setattr(r, "batch", FailingHistory)
+    try:
+        delta(servicer, [tombstone(base_hash=h)])
+    except Exception:
+        pass
+    assert not note.exists()
+    assert set((tmp_path / "history").rglob("*.bak")) - before  # its last version, kept

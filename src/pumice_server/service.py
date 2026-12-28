@@ -159,6 +159,9 @@ class SyncServiceServicer:
         os.makedirs(self.vaults_dir, exist_ok=True)
 
     def _verify_vault_access(self, vault_id: str, context) -> str:
+        return self._verify_vault_access_and_caller(vault_id, context)[0]
+
+    def _verify_vault_access_and_caller(self, vault_id: str, context):
         """Resolves and returns the vault owner this call is authorized against, aborting the
         RPC if the token is missing/invalid. Still authenticates via the token exactly as
         before; the returned owner is the caller's own username UNLESS an 'x-vault-owner'
@@ -174,7 +177,7 @@ class SyncServiceServicer:
         auth_header = metadata.get('authorization', '')
         if not auth_header:
             context.abort(StatusCode.UNAUTHENTICATED, "Missing authorization metadata")
-            return ""
+            return "", ""
 
         if auth_header.startswith('Bearer '):
             token = auth_header[7:].strip()
@@ -184,17 +187,11 @@ class SyncServiceServicer:
         device = self.repository.get_device_token(token)
         if not device:
             context.abort(StatusCode.UNAUTHENTICATED, "Invalid or missing auth token")
-            return ""
+            return "", ""
 
+        # (the vault owner this call acts on, the token's own user -- they differ for a share)
         owner_hint = unquote(metadata.get('x-vault-owner', ''))
-        return owner_hint if owner_hint else device["username"]
-
-    def _caller_username(self, context) -> str:
-        # The token's own user (not the vault owner a share resolves to); "" without a valid one.
-        auth = dict(context.invocation_metadata()).get('authorization', '')
-        token = auth[7:].strip() if auth.startswith('Bearer ') else auth.strip()
-        device = self.repository.get_device_token(token) if token else None
-        return device["username"] if device else ""
+        return (owner_hint if owner_hint else device["username"]), device["username"]
 
     def _get_vault_path(self, owner_username: str, vault_id: str) -> str:
         # One plain folder under the owner's (see vault_paths.resolve_vault_dir): not ".", "..", a
@@ -623,11 +620,10 @@ class SyncServiceServicer:
                             deleted=True,
                         )
                 except Exception as history_err:
-                    logger.error(f"Failed to record the deletion of {path} in history: {history_err}")
-                    try:
-                        os.remove(backup_file_path)  # no row points at it now
-                    except OSError:
-                        pass
+                    # The file is already gone: its backup is the only copy left. Kept, and named
+                    # here, so it can be recovered by hand.
+                    logger.error(f"Failed to record the deletion of {path} in history: {history_err}; "
+                                 f"its last version is kept at {backup_file_path}")
 
         # Record the server metadata as deleted too
         meta = {
@@ -1499,8 +1495,8 @@ class SyncServiceServicer:
         client's local files or trigger a fresh Delta for other connected sessions of this vault
         -- that's for a caller to handle (see ws_sync_resource.py's wiring)."""
         try:
-            owner_username = self._verify_vault_access(request.vault_id, context)
-            if self._caller_username(context) != owner_username:
+            owner_username, caller = self._verify_vault_access_and_caller(request.vault_id, context)
+            if caller != owner_username:
                 # A collaborator syncs a shared vault; only its owner can wipe it.
                 return wire_types.PurgeResponse(ok=False, error="Only the vault's owner can purge it")
             vault_path = self._get_vault_path(owner_username, request.vault_id)
