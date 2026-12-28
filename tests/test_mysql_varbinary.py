@@ -8,7 +8,6 @@ converted at startup only when their stored bytes are already UTF-8 and fit.
 """
 
 import logging
-import re
 
 import pytest
 from sqlalchemy import BigInteger, Boolean, Integer, String, Text
@@ -160,163 +159,26 @@ def test_mysql_never_pads_and_probing_is_gone(repo):
         assert not hasattr(repo, name), name
 
 
-# ─── converting an existing MySQL/MariaDB database ───────────────────────────────────────────
+# ─── no conversion of an existing MySQL/MariaDB database ─────────────────────────────────────
 
 
-class FakeMySQL:
-    """information_schema rows per (table, column): [data_type, charset, nullable, longest_bytes]."""
+def test_mysql_startup_converts_nothing_it_is_fresh_install_only(repo):
+    # utf8mb4 only, and fresh installs only: before this schema the server couldn't even create
+    # its tables on a utf8mb4 MySQL/MariaDB (file_metadata's PK was 3420 bytes > 3072), so there's
+    # no existing database to convert -- the VARBINARY key columns come from the schema itself.
+    for name in ("_upgrade_mysql", "_convert_mysql_column", "_rebuild_non_utf8_mysql_tables",
+                 "_restore_mysql_permalink", "_merge_owner_spellings_mysql"):
+        assert not hasattr(repo, name), name
 
-    def __init__(self, columns, lock=1):
-        self.columns = {k: list(v) for k, v in columns.items()}
-        self.lock = lock
-        self.statements = []
-        self.fail_alter = set()
+    class NoEngine:
+        def connect(self):
+            raise AssertionError("MySQL startup must not inspect or ALTER the key columns")
 
-    def execute(self, stmt, params=None):
-        sql = str(stmt)
-        params = dict(params or {})
-        self.statements.append((sql, params))
-        rows = []
-        if "@@SESSION.lock_wait_timeout" in sql:
-            rows = [(31536000,)]
-        elif sql.startswith("SET SESSION"):
-            rows = [(1,)]
-        elif "information_schema.COLUMNS" in sql:
-            info = self.columns.get((params["t"], params["c"]))
-            if info:
-                # DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH
-                width = info[4] if len(info) > 4 else (PATH_BYTES if info[0] == "varbinary" else 500)
-                rows = [(info[0], info[1], "YES" if info[2] else "NO", width)]
-        elif "MAX(LENGTH(" in sql:
-            m = re.search(r"MAX\(LENGTH\(`(\w+)`\)\), 0\) FROM `(\w+)`", sql)
-            rows = [(self.columns[(m.group(2), m.group(1))][3],)]
-        elif sql.lstrip().upper().startswith("ALTER TABLE"):
-            table = re.search(r"ALTER TABLE `(\w+)`", sql).group(1)
-            column = re.search(r"MODIFY COLUMN `(\w+)`", sql).group(1)
-            if (table, column) in self.fail_alter:
-                raise RuntimeError("lock wait timeout")
-            assert re.search(r"VARBINARY\(\d+\)", sql)
-            self.columns[(table, column)][0] = "varbinary"
-            self.columns[(table, column)][1] = None
-
-        class R:
-            def first(self_inner):
-                return rows[0] if rows else None
-
-            def fetchall(self_inner):
-                return rows
-        return R()
-
-
-def all_columns(data_type="varchar", charset="utf8mb4", longest=10):
-    cols = {(t, c): (data_type, charset, c == "related_path", longest) for t, c, _ in KEY_COLUMNS}
-    for t, c, _, _ in repository_module.MYSQL_EXTRA_BINARY_COLUMNS:
-        cols[(t, c)] = (data_type, charset, True, longest)
-    return cols
-
-
-def _alters(conn):
-    return [s for s, _ in conn.statements if s.lstrip().upper().startswith("ALTER TABLE")]
-
-
-def test_utf8_varchar_columns_become_varbinary_with_their_nullability(repo):
-    conn = FakeMySQL(all_columns())
-    state = repo._upgrade_path_collations(conn, "mysql", None)
-    alters = _alters(conn)
-    assert any(f"MODIFY COLUMN `path` VARBINARY({PATH_BYTES}) NOT NULL" in a and "`file_metadata`" in a for a in alters)
-    assert any(f"MODIFY COLUMN `related_path` VARBINARY({PATH_BYTES}) NULL" in a for a in alters)
-    assert any(f"MODIFY COLUMN `vault_id` VARBINARY({VAULT_ID_BYTES}) NOT NULL" in a for a in alters)
-    assert any(f"MODIFY COLUMN `owner_username` VARBINARY({OWNER_BYTES}) NOT NULL" in a for a in alters)
-    assert any("MODIFY COLUMN `plugin_id` VARBINARY(" in a for a in alters)  # an index member, converted too
-    assert not any("`permalink` VARBINARY(" in a for a in alters)  # a user-typed key: stays a VARCHAR
-    assert set(state) == {(t, c) for t, c, _ in KEY_COLUMNS}  # the verdict covers key columns only
-    assert all(s == (True, False) for s in state.values())
-
-
-@pytest.mark.parametrize("charset", ["utf8mb3", "utf8"])
-def test_utf8mb3_columns_hold_utf8_bytes_too_and_are_converted(repo, charset):
-    conn = FakeMySQL(all_columns(charset=charset))
-    repo._upgrade_path_collations(conn, "mysql", None)
-    assert len(_alters(conn)) == len(KEY_COLUMNS) + len(repository_module.MYSQL_EXTRA_BINARY_COLUMNS)
-
-
-def test_a_column_already_varbinary_is_left_alone(repo):
-    conn = FakeMySQL(all_columns(data_type="varbinary", charset=None))
-    state = repo._upgrade_path_collations(conn, "mysql", None)
-    assert _alters(conn) == []
-    assert all(s == (True, False) for s in state.values())
-
-
-def test_a_latin1_column_is_left_with_a_warning_and_counts_as_not_exact(repo, caplog):
-    cols = all_columns()
-    cols[("file_metadata", "path")] = ("varchar", "latin1", False, 10)
-    conn = FakeMySQL(cols)
-    with caplog.at_level(logging.WARNING):
-        state = repo._upgrade_path_collations(conn, "mysql", None)
-    assert not any("`file_metadata` MODIFY COLUMN `path`" in a for a in _alters(conn))
-    assert state[("file_metadata", "path")][0] is False
-    assert any("latin1" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
-
-
-def test_a_column_with_values_longer_than_the_byte_width_is_never_truncated(repo, caplog):
-    cols = all_columns()
-    cols[("vault_change_log", "path")] = ("varchar", "utf8mb4", False, PATH_BYTES + 1)
-    conn = FakeMySQL(cols)
-    with caplog.at_level(logging.ERROR):
-        state = repo._upgrade_path_collations(conn, "mysql", None)
-    assert not any("`vault_change_log` MODIFY COLUMN `path`" in a for a in _alters(conn))
-    assert state[("vault_change_log", "path")][0] is False
-    assert any(r.levelno == logging.ERROR and "vault_change_log.path" in r.getMessage() for r in caplog.records)
-
-
-def test_a_failed_alter_is_logged_and_the_rest_still_run(repo, caplog):
-    conn = FakeMySQL(all_columns())
-    conn.fail_alter = {("file_metadata", "path")}
-    with caplog.at_level(logging.ERROR):
-        state = repo._upgrade_path_collations(conn, "mysql", None)
-    assert state[("file_metadata", "path")][0] is False
-    assert any("`vault_change_log`" in a for a in _alters(conn))
-    assert any(r.levelno == logging.ERROR and "file_metadata" in r.getMessage() for r in caplog.records)
-
-
-def test_the_conversion_bounds_lock_waits_and_restores_the_session_setting(repo):
-    # One server process: no cross-instance lock. The bounded wait is a session setting -- put back
-    # before the connection goes back to the pool.
-    conn = FakeMySQL(all_columns())
-    repo._upgrade_path_collations(conn, "mysql", None)
-    sqls = [s for s, _ in conn.statements]
-    assert not any("GET_LOCK" in s or "RELEASE_LOCK" in s for s in sqls)
-    set_at = next(i for i, s in enumerate(sqls) if s.startswith("SET SESSION lock_wait_timeout = 10"))
-    first_read = next(i for i, s in enumerate(sqls) if "information_schema.COLUMNS" in s)
-    assert set_at < first_read
-    assert sqls[-1] == "SET SESSION lock_wait_timeout = 31536000"
-
-
-def test_the_session_setting_is_restored_even_when_a_read_fails(repo):
-    conn = FakeMySQL(all_columns())
-    real = conn.execute
-
-    def failing(stmt, params=None):
-        if "MAX(LENGTH(" in str(stmt):
-            raise RuntimeError("connection lost")
-        return real(stmt, params)
-
-    conn.execute = failing
-    with pytest.raises(RuntimeError):
-        repo._upgrade_path_collations(conn, "mysql", None)
-    assert conn.statements[-1][0] == "SET SESSION lock_wait_timeout = 31536000"
-
-
-def test_path_limits_come_from_the_actual_columns(repo):
-    # VARBINARY path columns: a byte limit. One left as VARCHAR(500) (not converted): a
-    # 500-character limit for every path, and no byte limit from that column.
-    cols = all_columns(data_type="varbinary", charset=None)
     repo._dialect_name = "mysql"
-    repo._upgrade_path_collations(FakeMySQL(cols), "mysql", None)
-    assert repo._path_limits == (PATH_BYTES, None)
-    cols[("file_history", "path")] = ("varchar", "latin1", False, 10, 500)
-    repo._upgrade_path_collations(FakeMySQL(cols), "mysql", None)
-    assert repo._path_limits == (PATH_BYTES, 500)
+    repo.engine = NoEngine()
+    repo.exact_paths = True
+    repo._run_path_collation_upgrade()
+    assert repo.exact_paths is True
 
 
 def test_the_extra_index_members_are_varbinary_on_mysql_only(repo):

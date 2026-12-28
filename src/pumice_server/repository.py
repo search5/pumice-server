@@ -28,7 +28,10 @@ from .vault_paths import is_reserved_owner_name
 # Key columns compare exactly -- byte for byte, as on disk and in Python -- on every database:
 # MySQL/MariaDB store them as VARBINARY holding UTF-8 (Utf8Bytes: no collation, no PAD SPACE, no
 # charset at all); PostgreSQL uses COLLATE "C", CUBRID utf8_bin, SQLite its BINARY default. An
-# existing database is converted at startup (_upgrade_path_collations). Nothing then has to guess
+# existing PostgreSQL / CUBRID database is converted at startup (_upgrade_path_collations).
+# MySQL/MariaDB: utf8mb4 servers only, and fresh installs only -- before this schema the server
+# couldn't create its tables there at all (file_metadata's utf8mb4 PK was 3420 bytes, over InnoDB's
+# 3072), so there's no existing MySQL/MariaDB database to upgrade. Nothing then has to guess
 # how a collation folds two spellings together. Where the exact collation available still compares
 # space-padded (CUBRID's VARCHAR: 'a.md' = 'a.md '), paths ending in a space are refused
 # (pads_trailing_spaces).
@@ -50,8 +53,8 @@ _VAULT_KEY_TABLES = ("file_metadata", "file_history", "vault_change_log", "publi
 # (table, column, length): every key column that must compare exactly.
 KEY_COLUMNS = tuple((t, c, PATH_LENGTH) for t, c in PATH_COLUMNS) + tuple(
     (t, c, n) for t in _VAULT_KEY_TABLES for c, n in (("owner_username", OWNER_LENGTH), ("vault_id", VAULT_ID_LENGTH)))
-# How long a startup ALTER may wait for a lock (another client holding the table) before it gives
-# up on that column; a session setting, put back afterwards.
+# How long a startup ALTER may wait for a lock (PostgreSQL; another client holding the table) before
+# it gives up on that column; a session setting, put back afterwards.
 _LOCK_WAIT_SECONDS = 10
 _COLLATION_NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _CUBRID_EXACT_COLLATION = "utf8_bin"
@@ -486,9 +489,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         self.max_path_chars = None if binary or self._dialect_name == "sqlite" else PATH_LENGTH
         # (bytes, chars) found by the startup upgrade from the actual path columns.
         self._path_limits = (self.max_path_bytes, self.max_path_chars)
-        # Spelling -> users row spelling, merged at startup (MySQL/MariaDB only): the caller
-        # renames the owners' folders to match (vault_paths.rename_owner_folders).
-        self.owner_spelling_changes: Dict[str, str] = {}
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
@@ -501,22 +501,18 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         return dialect_name == "cubrid"
 
     def _run_path_collation_upgrade(self) -> None:
-        if self._dialect_name not in ("mysql", "mariadb", "postgresql", "cubrid"):
-            return  # SQLite compares exactly (BINARY) already
+        # SQLite compares exactly (BINARY) already; MySQL/MariaDB are fresh installs with VARBINARY
+        # key columns from the schema itself (see the module comment) -- nothing to convert.
+        if self._dialect_name not in ("postgresql", "cubrid"):
+            return
         target = _CUBRID_EXACT_COLLATION if self._dialect_name == "cubrid" else None
         try:
-            if self._dialect_name in Utf8Bytes.BINARY_DIALECTS:
-                self._rebuild_non_utf8_mysql_tables()
             with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
                 states = self._upgrade_path_collations(conn, self._dialect_name, target)
             self.exact_paths, self.pads_trailing_spaces, self.pads_key_spaces = self._verdict(states)
             self.max_path_bytes, self.max_path_chars = self._path_limits
-        except Exception as e:  # unknown counts as not exact -- and the strictest path limits
+        except Exception as e:  # unknown counts as not exact
             self.exact_paths = False
-            if self._dialect_name in Utf8Bytes.BINARY_DIALECTS:
-                self.max_path_bytes, self.max_path_chars = PATH_BYTES, PATH_LENGTH
-                # The columns may still be PAD SPACE VARCHARs: 'a.md ' would share 'a.md''s row.
-                self.pads_trailing_spaces = self.pads_key_spaces = True
             logger.error(f"Could not check the key columns' collation ({e}); "
                          "conditional deletes no longer trust the cursor alone")
             return
@@ -536,22 +532,16 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         return exact, pads_paths, pads_keys
 
     def _upgrade_path_collations(self, conn, dialect_name: str, target: Optional[str]) -> Dict[tuple, tuple]:
-        """Converts each key column of an existing database to exact comparison, one column at a
-        time, and returns every key column's resulting behavior: (table, column) -> (exact, pads).
-
-        MySQL/MariaDB: VARCHAR -> VARBINARY of the UTF-8 bytes, only where the stored bytes already
-        are UTF-8 (charset utf8mb4 / utf8mb3) and every value fits the byte width -- a latin1 (or
-        other) column, or one with a longer value, is left as it is with a warning/error and counts
-        as not exact; nothing is ever re-encoded or truncated. PostgreSQL: a nondeterministic
-        collation -> "C". CUBRID: -> utf8_bin (target). Under a case-insensitive (or otherwise
+        """Converts each key column of an existing PostgreSQL / CUBRID database to exact
+        comparison, one column at a time, and returns every key column's resulting behavior:
+        (table, column) -> (exact, pads). PostgreSQL: a nondeterministic collation -> "C". CUBRID:
+        -> utf8_bin (target). (MySQL/MariaDB: fresh installs only, nothing to convert.) Under a case-insensitive (or otherwise
         folding) collation no two rows can have keys that differ only in spelling -- the database
         treated them as one -- so moving to exact comparison can't make two rows collide on a key.
 
         Also records the path columns' actual limits in self._path_limits: (max UTF-8 bytes, max
         characters), each None when no column imposes one. Lock waits are bounded by a session
         setting that is put back before the connection returns to the pool."""
-        if dialect_name in ("mysql", "mariadb"):
-            return self._upgrade_mysql(conn)
         if dialect_name == "postgresql":
             return self._upgrade_postgres(conn)
         return self._upgrade_cubrid(conn, target)
@@ -566,126 +556,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return False
         logger.info(f"Converted {table}.{column} in {time.monotonic() - started:.1f}s")
         return True
-
-    def _upgrade_mysql(self, conn) -> Dict[tuple, tuple]:
-        states: Dict[tuple, tuple] = {}
-        byte_limits, char_limits = [], []
-        saved = conn.execute(text("SELECT @@SESSION.lock_wait_timeout")).first()
-        conn.execute(text(f"SET SESSION lock_wait_timeout = {_LOCK_WAIT_SECONDS}"))
-        columns = [(t, c, _MYSQL_BYTES_FOR_LENGTH[n], True) for t, c, n in KEY_COLUMNS]
-        columns += [(t, c, nbytes, False) for t, c, _, nbytes in MYSQL_EXTRA_BINARY_COLUMNS]
-        path_cols = set(PATH_COLUMNS)
-        try:
-            self._restore_mysql_permalink(conn)
-            for table, column, nbytes, is_key in columns:
-                row = conn.execute(text(
-                    "SELECT DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH "
-                    "FROM information_schema.COLUMNS "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
-                ), {"t": table, "c": column}).first()
-                if row is None:
-                    continue
-                data_type, charset, nullable = str(row[0]).lower(), row[1], row[2]
-                width = int(row[3]) if len(row) > 3 and row[3] is not None else None
-                exact = data_type == "varbinary"
-                if not exact:
-                    exact = self._convert_mysql_column(conn, table, column, nbytes, charset, nullable == "YES")
-                    if exact:
-                        width = nbytes
-                if (table, column) in path_cols:
-                    # VARBINARY holds bytes; a column left as VARCHAR holds characters.
-                    if exact:
-                        byte_limits.append(width or nbytes)
-                    else:
-                        char_limits.append(width or PATH_LENGTH)
-                if is_key:
-                    # VARBINARY never pads; a column left as VARCHAR is judged unknown -- not exact,
-                    # and padding assumed (paths ending in a space refused).
-                    states[(table, column)] = (True, False) if exact else (False, True)
-        finally:
-            # A session setting: the pooled connection would keep it for every later statement.
-            restore = int(saved[0]) if saved is not None and saved[0] is not None else None
-            conn.execute(text(f"SET SESSION lock_wait_timeout = {restore}" if restore is not None
-                              else "SET SESSION lock_wait_timeout = DEFAULT"))
-        self._path_limits = (min(byte_limits) if byte_limits else None, min(char_limits) if char_limits else None)
-        return states
-
-    def _rebuild_non_utf8_mysql_tables(self) -> None:
-        """MySQL/MariaDB: a table whose key columns aren't UTF-8 (latin1, the default of older
-        servers) can't just be ALTERed to VARBINARY -- the stored bytes aren't UTF-8 -- nor left
-        as VARCHAR (the key binds are UTF-8 bytes). It's rebuilt instead: renamed aside, created
-        anew with VARBINARY keys, and its rows copied over read as text (the driver decodes
-        latin1 correctly) and written through the new types. The old table goes only once the new
-        one is filled; on any failure it's restored (and the columns count as not exact)."""
-        wanted = {(t, c) for t, c, _ in KEY_COLUMNS} | {(t, c) for t, c, _, _ in MYSQL_EXTRA_BINARY_COLUMNS}
-        with self.engine.connect() as conn:
-            rows = conn.execute(text(
-                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_SET_NAME FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA = DATABASE()"
-            )).fetchall()
-        to_rebuild = sorted({
-            _as_text(t) for t, c, dtype, charset in rows
-            if (_as_text(t), _as_text(c)) in wanted and str(dtype).lower() != "varbinary"
-            and (_as_text(charset) or "").lower() not in ("utf8mb4", "utf8mb3", "utf8")
-        })
-        for name in to_rebuild:
-            table = self._meta.tables.get(name)
-            if table is None:
-                continue
-            backup = f"{name}__migration_backup"
-            started = time.monotonic()
-            logger.info(f"Rebuilding {name}: its key columns aren't UTF-8")
-            self._restore_table_backup(name)
-            try:
-                with self.engine.begin() as conn:
-                    def populate(c, table=table, backup=backup) -> None:
-                        present = {_as_text(r[0]) for r in c.exec_driver_sql(f"SHOW COLUMNS FROM `{backup}`").fetchall()}
-                        names = [col.name for col in table.columns if col.name in present]
-                        old = c.exec_driver_sql(
-                            f"SELECT {', '.join(f'`{n}`' for n in names)} FROM `{backup}`").fetchall()
-                        if old:
-                            c.execute(insert(table), [dict(zip(names, r)) for r in old])
-
-                    self._replace_table_safely(conn, name, table, populate)
-                logger.info(f"Rebuilt {name} in {time.monotonic() - started:.1f}s")
-            except Exception as e:
-                logger.error(f"Could not rebuild {name} with UTF-8 keys ({e}): left as it is, not exact")
-                self._restore_table_backup(name)
-
-    def _restore_mysql_permalink(self, conn) -> None:
-        """published_files.permalink as a case-insensitive VARCHAR with a prefix index: an
-        earlier build of this server stored it as VARBINARY (UTF-8 bytes), which made permalink
-        lookups case-sensitive. The bytes are UTF-8, so converting them to utf8mb4 keeps the text."""
-        row = conn.execute(text(
-            "SELECT DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
-        ), {"t": "published_files", "c": "permalink"}).first()
-        if row is None or str(row[0]).lower() != "varbinary":
-            return
-        null = "NULL" if row[2] == "YES" else "NOT NULL"
-        has_index = conn.execute(text(
-            "SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
-            "AND TABLE_NAME = 'published_files' AND INDEX_NAME = 'idx_published_files_permalink' LIMIT 1"
-        )).first() is not None
-        drop = "DROP INDEX idx_published_files_permalink, " if has_index else ""
-        self._alter(conn, "published_files", "permalink",
-                    f"ALTER TABLE published_files {drop}"
-                    f"MODIFY permalink VARCHAR(500) CHARACTER SET utf8mb4 {null}, "
-                    f"ADD INDEX idx_published_files_permalink (owner_username, vault_id, permalink({PERMALINK_INDEX_PREFIX}))")
-
-    def _convert_mysql_column(self, conn, table: str, column: str, nbytes: int, charset: Optional[str],
-                              nullable: bool) -> bool:
-        if (charset or "").lower() not in ("utf8mb4", "utf8mb3", "utf8"):
-            logger.warning(f"{table}.{column} is {charset}, not UTF-8: left as it is "
-                           "(its stored bytes aren't UTF-8, converting could re-encode them)")
-            return False
-        longest = conn.execute(text(f"SELECT COALESCE(MAX(LENGTH(`{column}`)), 0) FROM `{table}`")).first()
-        if longest is not None and int(longest[0] or 0) > nbytes:
-            logger.error(f"{table}.{column} holds a value of {int(longest[0])} bytes, more than {nbytes}: "
-                         "not converted (nothing is truncated)")
-            return False
-        null = "NULL" if nullable else "NOT NULL"
-        return self._alter(conn, table, column, f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` VARBINARY({nbytes}) {null}")
 
     def _upgrade_postgres(self, conn) -> Dict[tuple, tuple]:
         states: Dict[tuple, tuple] = {}
@@ -1079,11 +949,10 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
         self._migrate_to_owner_scoped_schema()
         self._migrate_plugin_enablement_to_vault_scoped_schema()
-        self._merge_owner_spellings_mysql()
         # Last: the migrations above read and rewrite rows of the old schema with plain string
-        # keys, before those columns change storage (MySQL/MariaDB: VARCHAR -> VARBINARY, whose
-        # raw reads return bytes) or collation; create_all() doesn't change an existing table,
-        # so an older database's key columns get their exact comparison here.
+        # keys, before those columns change collation (PostgreSQL / CUBRID); create_all() doesn't
+        # change an existing table, so an older database's key columns get their exact comparison
+        # here.
         self._run_path_collation_upgrade()
         # create_all() doesn't add an index to a table that already exists.
         try:
@@ -1098,57 +967,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         except Exception as e:  # startup goes on (it's a lookup speed-up), but visibly
             logger.error(f"Could not create idx_change_log_owner_vault_path: {e}")
 
-
-    def _merge_owner_spellings_mysql(self) -> None:
-        """MySQL/MariaDB, once: while the owner key columns still compare case-insensitively (an
-        existing deployment before their VARBINARY conversion), 'Alice' and 'alice' were one owner
-        -- rows, tokens and the users row may spell it differently. Before the conversion makes
-        them different owners, every spelling the database itself treats as equal to a users row's
-        is set to that row's spelling, in device_tokens and every owner-keyed table. Under the
-        case-insensitive comparison no two rows differ only in that spelling, so this can't make
-        two rows collide on a key. The spellings changed are kept in owner_spelling_changes for
-        the owners' folders (renamed by the caller, which knows data_dir). Never on a database
-        that compares exactly: there 'Bob' and 'bob' are different accounts."""
-        if self._dialect_name not in Utf8Bytes.BINARY_DIALECTS:
-            return
-        owner_columns = [(t, "owner_username") for t in _VAULT_KEY_TABLES] + [("device_tokens", "username")]
-        try:
-            changes: Dict[str, str] = {}
-            with self.engine.begin() as conn:
-                folding = []
-                for table, column in owner_columns:
-                    row = conn.execute(text(
-                        "SELECT DATA_TYPE FROM information_schema.COLUMNS "
-                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
-                    ), {"t": table, "c": column}).first()
-                    if row is not None and str(row[0]).lower() != "varbinary":
-                        folding.append((table, column))
-                # Converted already (or a fresh install): the owner keys compare exactly -- the
-                # merge belongs to the one startup before the conversion.
-                if not any(t != "device_tokens" for t, _ in folding):
-                    return
-                users = [_as_text(r[0]) for r in conn.exec_driver_sql("SELECT username FROM users").fetchall()]
-                for table, column in folding:
-                    for user in users:
-                        # The database's own equality (case-insensitive at this point) finds the
-                        # spellings; the byte comparison picks the ones that differ.
-                        spellings = conn.execute(text(
-                            f"SELECT DISTINCT `{column}` FROM `{table}` WHERE `{column}` = :u"), {"u": user}).fetchall()
-                        for (spelling,) in spellings:
-                            spelling = _as_text(spelling)
-                            if spelling == user:
-                                continue
-                            conn.execute(text(
-                                f"UPDATE `{table}` SET `{column}` = :u "
-                                f"WHERE CAST(CONVERT(`{column}` USING utf8mb4) AS BINARY) = CAST(:s AS BINARY)"),
-                                {"u": user, "s": spelling})
-                            changes[spelling] = user
-            if changes:
-                logger.info(f"Merged owner spellings into the users rows' ({len(changes)}): "
-                            + ", ".join(f"{a!r} -> {b!r}" for a, b in sorted(changes.items())))
-            self.owner_spelling_changes = changes
-        except Exception as e:
-            logger.error(f"Could not merge owner spellings: {e}")
 
     def _replace_table_safely(self, conn, name: str, new_table: Table, populate: Callable[[Any], None]) -> None:
         """Swaps `name`'s table for `new_table` (same name, new schema) without ever risking data
@@ -1819,9 +1637,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ).fetchone()
             if not row:
                 return None
-            # As stored: a token names exactly one owner. (On MySQL/MariaDB the spellings a
-            # case-insensitive database used to treat as one are merged once, at startup -- see
-            # _merge_owner_spellings_mysql; anywhere else 'Bob' and 'bob' are different accounts.)
+            # As stored: a token names exactly one owner ('Bob' and 'bob' are different accounts).
             return dict(row._mapping)
 
     def list_device_tokens(self, username: str) -> list:
@@ -2101,6 +1917,14 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # (non-shared) call site keeps working byte-for-byte identically through this branch.
         if not requested_owner_username or requested_owner_username == caller_username:
             return caller_username
+        # The owner's own spelling, where the users table finds it under another one (a
+        # case-insensitive users table: 'Alice' -> 'alice'); the share and every key use it. On a
+        # database that compares usernames exactly, another spelling just finds no such user.
+        owner_row = self.get_user_by_username(requested_owner_username)
+        if owner_row is not None:
+            requested_owner_username = owner_row["username"]
+            if requested_owner_username == caller_username:
+                return caller_username
 
         with self.engine.begin() as conn:
             caller = conn.execute(

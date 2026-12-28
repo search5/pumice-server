@@ -171,6 +171,17 @@ from pyramid.security import NO_PERMISSION_REQUIRED
 from pyramid.view import forbidden_view_config
 from pyramid.httpexceptions import HTTPForbidden, HTTPFound, HTTPMovedPermanently, HTTPNotFound
 
+def _admin_username(repository) -> Optional[str]:
+    """The env-configured admin's owner spelling: the users row's when one matches ADMIN_USER (a
+    case-insensitive users table can hold it as 'admin' for ADMIN_USER='Admin'), else ADMIN_USER
+    itself. Tokens are issued, and the admin recognized, under this one spelling."""
+    admin_user = os.getenv("ADMIN_USER")
+    if not admin_user:
+        return None
+    row = repository.get_user_by_username(admin_user) if repository is not None else None
+    return row["username"] if row else admin_user
+
+
 class DeviceTokenSecurityPolicy:
     def identity(self, request):
         token = extract_token(request)
@@ -179,8 +190,7 @@ class DeviceTokenSecurityPolicy:
         device = request.repository.get_device_token(token)
         if not device:
             return None
-        admin_user = os.getenv("ADMIN_USER")
-        is_admin = (device["username"] == admin_user) if admin_user else False
+        is_admin = device["username"] == _admin_username(request.repository)
         return {"username": device["username"], "is_admin": is_admin}
 
     def authenticated_userid(self, request):
@@ -341,8 +351,7 @@ def get_authenticated_user(request):
 
     device = request.repository.get_device_token(token) if request.repository else None
     if device:
-        admin_user = os.getenv("ADMIN_USER")
-        is_admin = (device["username"] == admin_user) if admin_user else False
+        is_admin = device["username"] == _admin_username(request.repository)
         return {"username": device["username"], "is_admin": is_admin}
 
     return None
@@ -544,14 +553,17 @@ def user_login_view(request):
                 # device/browser doesn't invalidate earlier sessions -- each is its own row,
                 # individually revocable from the device management UI.
                 session_token = secrets.token_hex(32)
-                request.repository.create_device_token(session_token, admin_user, device_name, int(time.time() * 1000))
+                # The users row's spelling when there is one, as for every other login (and as
+                # the admin is recognized: _admin_username).
+                admin_owner = _admin_username(request.repository) or admin_user
+                request.repository.create_device_token(session_token, admin_owner, device_name, int(time.time() * 1000))
                 set_session_cookie(request, session_token)
                 logger.info(f"Successful admin login for user '{username}' via environment variables.")
                 return {
                     "device_token": session_token,
-                    "email": admin_user,
+                    "email": admin_owner,
                     "name": "Administrator",
-                    "username": admin_user,
+                    "username": admin_owner,
                     "is_admin": True
                 }
             else:

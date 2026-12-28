@@ -47,15 +47,15 @@ def test_storable_checks_a_character_limit_too():
 
 
 def test_the_repository_applies_the_limits_found_by_the_upgrade(repo, monkeypatch):  # noqa: F811
-    repo._dialect_name = "mysql"
+    repo._dialect_name = "postgresql"
 
     def upgrade(conn, dialect, target):
-        repo._path_limits = (1600, 500)
+        repo._path_limits = (None, 500)
         return {}
 
     monkeypatch.setattr(repo, "_upgrade_path_collations", upgrade)
     repo._run_path_collation_upgrade()
-    assert (repo.max_path_bytes, repo.max_path_chars) == (1600, 500)
+    assert (repo.max_path_bytes, repo.max_path_chars) == (None, 500)
 
 
 # ─── 5. login stores the canonical username ────────────────────────────────────────────────────

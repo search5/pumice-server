@@ -97,7 +97,8 @@ def test_sqlite_is_exact(repo):
 
 
 def test_a_failed_check_leaves_the_repository_degraded_with_one_error(repo, caplog, monkeypatch):
-    repo._dialect_name = "mysql"
+    # (PostgreSQL / CUBRID: MySQL/MariaDB are fresh installs, nothing is checked there.)
+    repo._dialect_name = "postgresql"
     monkeypatch.setattr(repo, "_upgrade_path_collations", lambda *a: (_ for _ in ()).throw(RuntimeError("gone")))
     with caplog.at_level(logging.ERROR):
         repo._run_path_collation_upgrade()

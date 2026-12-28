@@ -78,10 +78,6 @@ def main():
     db_type = args.db_type.lower()
     url = build_connection_url(db_type, args.data_dir)
     repository = SqlAlchemyMetadataRepository(url)
-    # Owner spellings the database merged at startup (MySQL/MariaDB, before its key columns compare
-    # exactly): the owners' folders follow.
-    from pumice_server.vault_paths import rename_owner_folders
-    rename_owner_folders(args.data_dir, repository.owner_spelling_changes)
     logger.info(f"Using SQLAlchemy metadata repository ({db_type}).")
 
     # An admin account must exist from the moment the server is deployed -- there's no
