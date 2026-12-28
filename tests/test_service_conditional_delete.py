@@ -1170,7 +1170,8 @@ def test_a_refused_tombstone_is_a_conflict_only_if_its_version_was_once_the_serv
 
 
 def test_the_save_doesnt_stat_files_the_database_already_had(tmp_path, repo, monkeypatch):
-    # Only paths new since the walk's snapshot are re-checked, and not while holding the lock.
+    # Only paths new since the walk's snapshot (and not in the metadata) are re-checked -- under the
+    # lock, where a purge between walk and save can't slip past the check (round 26).
     import pumice_server.service as service_module
     from pumice_server import path_locks
     servicer, note, _ = setup_vault(tmp_path, repo)
@@ -1190,7 +1191,7 @@ def test_the_save_doesnt_stat_files_the_database_already_had(tmp_path, repo, mon
     monkeypatch.setattr(service_module.os.path, "exists", exists)
     servicer._scan_save(str(note.parent), "alice", "vault1", walk)
     assert [c for c in checked if c[0].startswith("k")] == []
-    assert not any(held for _, held in checked)
+    assert ("fresh.md", True) in checked
 
 
 def test_a_successful_deltas_first_scan_backups_stay_with_their_history_rows(tmp_path, repo):

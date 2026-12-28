@@ -2,7 +2,7 @@
 
 1. A schema-only startup mode for the backup/reload upgrade (no ADMIN_USER row seeded, so the
    data-only dump's users rows load).
-2. SQLite: one shared DBAPI connection -> transactions from different threads are serialized.
+2. (SQLite threads: superseded by round 26 -- a pooled connection per thread, WAL.)
 3. Delta's need_upload filter runs once per path, off the event loop.
 4. init_db refuses a mismatched schema before any in-place migration touches it.
 5. A bad vault id at push time is a refusal, not an exception.
@@ -67,41 +67,7 @@ def test_a_normal_start_without_admin_credentials_exits(tmp_path, repo, monkeypa
 
 # 2 ──────────────────────────────────────────────────────────────────────────────────────────
 
-def test_sqlite_transactions_from_two_threads_dont_commit_each_others_writes():
-    # One DBAPI connection for every thread (StaticPool): without serialization, B's commit also
-    # commits A's half-written batch, which A then can't roll back.
-    import time
-    r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
-    meta = {"modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
-    a_inside, b_done = threading.Event(), threading.Event()
-    errors = []
-
-    def a():
-        try:
-            with r.batch() as batch:
-                batch.save_one("alice", "v", "a.md", dict(meta, path="a.md"))
-                a_inside.set()
-                b_done.wait(1.0)  # serialized: B is blocked, this times out
-                raise RuntimeError("A fails after a partial write")
-        except RuntimeError:
-            pass
-        except Exception as e:  # pragma: no cover
-            errors.append(e)
-
-    def b():
-        a_inside.wait(5)
-        try:
-            r.save_one("alice", "v", "b.md", dict(meta, path="b.md"))
-        except Exception as e:  # pragma: no cover
-            errors.append(e)
-        b_done.set()
-
-    ta, tb = threading.Thread(target=a), threading.Thread(target=b)
-    ta.start(); tb.start()
-    ta.join(10); tb.join(10)
-    assert not errors, errors
-    assert r.load_one("alice", "v", "a.md") is None  # rolled back -- not committed by B
-    assert r.load_one("alice", "v", "b.md") is not None
+# (Moved to test_round26: file-backed SQLite, a connection per thread.)
 
 
 # 3 ──────────────────────────────────────────────────────────────────────────────────────────
