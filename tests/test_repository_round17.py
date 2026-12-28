@@ -25,7 +25,7 @@ TOMB = {"path": "gone.md", "modified_at_ms": 5, "size_bytes": 0, "content_hash":
 
 
 def test_only_cubrid_gets_an_empty_string_sentinel():
-    assert SqlAlchemyMetadataRepository._empty_sentinel_for("cubrid") == "-"
+    assert SqlAlchemyMetadataRepository._empty_sentinel_for("cubrid") == "\x1f"
     for other in ("sqlite", "postgresql", "mysql", "mariadb"):
         assert SqlAlchemyMetadataRepository._empty_sentinel_for(other) is None
 
@@ -36,7 +36,7 @@ def _raw(repo, table, column):
 
 
 def test_cubrid_stores_a_sentinel_for_empty_strings_and_reads_it_back_as_empty(repo):
-    repo._empty_sentinel = "-"  # as on CUBRID
+    repo._empty_sentinel = "\x1f"  # as on CUBRID
     repo.save_one("alice", "v", "gone.md", TOMB)
     repo.record_change("alice", "v", "gone.md", TOMB)
     repo.record_journal_baseline("alice", "v")
@@ -87,21 +87,23 @@ class _FakePgConn:
 
         class R:
             def first(self_inner):
-                return None
+                return (True,) if "pg_try_advisory_lock" in sql else None
         return R()
 
 
 def test_the_postgres_index_upgrade_resets_lock_timeout_afterwards():
     conn = _FakePgConn()
     SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
-    assert conn.statements[-1] == "RESET lock_timeout"
+    # Reset before the connection goes back to the pool -- only the advisory unlock comes after it.
+    assert conn.statements[-2] == "RESET lock_timeout" and "pg_advisory_unlock" in conn.statements[-1]
 
 
 def test_the_postgres_index_upgrade_resets_lock_timeout_even_when_the_build_fails():
     conn = _FakePgConn(fail_on="CREATE INDEX")
     with pytest.raises(RuntimeError):
         SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
-    assert conn.statements[-1] == "RESET lock_timeout"
+    # Reset before the connection goes back to the pool -- only the advisory unlock comes after it.
+    assert conn.statements[-2] == "RESET lock_timeout" and "pg_advisory_unlock" in conn.statements[-1]
 
 
 # ─── 6. CUBRID: an existing index is recognized, not logged as a failure ───────────────────────
@@ -186,20 +188,14 @@ def test_a_spelling_the_database_hands_back_differently_falls_back_to_per_path_l
     assert "café.md" in looked_up
 
 
-def test_on_a_folding_collation_unmatched_paths_are_looked_up_one_by_one(repo):
-    repo._dialect_name = "mysql"
+def test_on_a_folding_collation_unmatched_paths_are_placed_by_key_not_looked_up_one_by_one(repo):
+    from pumice_server.repository import make_path_key
+    repo._path_key = make_path_key(True, False, True)  # as probed on a MySQL *_ci collation
     repo.record_change("alice", "v", "a.md", dict(TOMB, path="a.md"))
     looked_up = []
     real_one = repo._latest_change_id_for
     repo._latest_change_id_for = lambda conn, o, v, p: (looked_up.append(p), real_one(conn, o, v, p))[1]
-    repo.get_paths_latest_change_ids("alice", "v", ["a.md", "b.md"])
-    assert looked_up == ["b.md"]
+    out = repo.get_paths_latest_change_ids("alice", "v", ["a.md", "b.md"])
+    assert looked_up == [] and "a.md" in out and "b.md" not in out
 
 
-# ─── 5. the folding property ──────────────────────────────────────────────────────────────────
-
-
-def test_only_mysql_and_mariadb_fold_path_keys(repo):
-    for name, folds in (("mysql", True), ("mariadb", True), ("sqlite", False), ("postgresql", False), ("cubrid", False)):
-        repo._dialect_name = name
-        assert repo.path_keys_fold is folds, name

@@ -266,7 +266,7 @@ class McpResource(Resource):
         same-hash-skip-backup dedup optimization -- write_note is an occasional agent-driven write,
         not continuous sync traffic, so the extra backup-per-write cost doesn't matter here, and
         skipping the dedup check keeps this simpler."""
-        final_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path)
+        final_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path, must_exist=False)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), path):
             raise ToolError(f"Invalid path: '{path}'")
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -317,7 +317,7 @@ class McpResource(Resource):
         service.py's own rename-detected write path (finalize_pushed_file always backs up the
         file at its new location, even though content is unchanged)."""
         old_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, old_path)
-        new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path)
+        new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path, must_exist=False)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), new_path):
             raise ToolError(f"Invalid path: '{new_path}'")
         os.makedirs(os.path.dirname(new_full_path), exist_ok=True)

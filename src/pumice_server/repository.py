@@ -3,7 +3,9 @@ from contextlib import contextmanager
 import os
 import json
 import logging
+import re
 import time
+import unicodedata
 import uuid
 from typing import Callable, Dict, Any, Optional
 
@@ -15,6 +17,31 @@ from sqlalchemy import (
 from sqlalchemy.pool import StaticPool
 
 from .vault_paths import is_reserved_owner_name
+
+
+# pg_try_advisory_lock key for the startup index upgrade ("pumi").
+_PG_INDEX_UPGRADE_LOCK = 0x70756D69
+
+
+def make_path_key(case_insensitive: bool, accent_insensitive: bool, pad_space: bool) -> Optional[Callable[[str], str]]:
+    """A Python key for path strings that compares like a database collation does: None for an
+    exact (binary) collation, else a function mapping every collation-equal spelling to one key
+    -- case folded, accents and Unicode normal forms unified, trailing spaces dropped, as the
+    collation says."""
+    if not (case_insensitive or accent_insensitive or pad_space):
+        return None
+
+    def key(path: str) -> str:
+        s = unicodedata.normalize("NFC", path)
+        if accent_insensitive:
+            s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
+        if case_insensitive:
+            s = s.casefold()
+        if pad_space:
+            s = s.rstrip(" ")
+        return s
+
+    return key
 
 logger = logging.getLogger(__name__)
 
@@ -338,20 +365,70 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # CUBRID (oracle_style_empty_string=yes) stores '' as NULL, which a NOT NULL column refuses:
         # there an empty string is written as this sentinel and read back as '' (see _enc/_dec).
         self._empty_sentinel = self._empty_sentinel_for(self._dialect_name)
+        self._path_key: Optional[Callable[[str], str]] = None
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
+        self._init_path_key()
+
+    # MySQL/MariaDB's default collations: case- and trailing-space-insensitive (the fallback when
+    # the actual collation can't be read).
+    _DEFAULT_FOLDING_KEY = staticmethod(make_path_key(True, False, True))
+
+    def _init_path_key(self) -> None:
+        if self._dialect_name not in ("mysql", "mariadb"):
+            self._path_key = None
+            return
+        try:
+            with self.engine.connect() as conn:
+                self._path_key = self._probe_path_key(conn)
+        except Exception as e:
+            logger.warning(f"Could not read the path collation ({e}); assuming the default (case/space-insensitive)")
+            self._path_key = self._DEFAULT_FOLDING_KEY
+
+    def _probe_path_key(self, conn) -> Optional[Callable[[str], str]]:
+        try:
+            return self._path_key_from_collation(conn)
+        except Exception as e:
+            logger.warning(f"Could not probe the path collation ({e}); assuming the default (case/space-insensitive)")
+            return self._DEFAULT_FOLDING_KEY
+
+    @staticmethod
+    def _path_key_from_collation(conn) -> Optional[Callable[[str], str]]:
+        """Reads file_metadata.path's collation and asks the database how it compares: case,
+        accents, trailing spaces. The collation name only goes into SQL after a strict check."""
+        name = conn.execute(text(
+            "SELECT COLLATION_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'file_metadata' AND COLUMN_NAME = 'path'"
+        )).scalar()
+        if not name or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            raise ValueError(f"unexpected collation name {name!r}")
+        cs = name.split("_", 1)[0]
+        row = conn.execute(text(
+            f"SELECT _{cs}'A' = _{cs}'a' COLLATE {name}, "
+            f"_{cs}'e' = _{cs}'\u00e9' COLLATE {name}, "
+            f"_{cs}'a' = _{cs}'a ' COLLATE {name}"
+        )).first()
+        if row is None:
+            raise ValueError("no answer from the collation probe")
+        return make_path_key(bool(row[0]), bool(row[1]), bool(row[2]))
+
+    @property
+    def path_key(self) -> Optional[Callable[[str], str]]:
+        """How this database compares path keys (see make_path_key): None where it compares them
+        exactly. Two disk spellings with one key are one metadata row."""
+        return self._path_key
 
     @staticmethod
     def _empty_sentinel_for(dialect_name: str) -> Optional[str]:
-        # Never a content hash (hex) nor a path the server writes.
-        return "-" if dialect_name == "cubrid" else None
+        # A control character (unit separator): never in a content hash, a path, a device or user
+        # name -- unlike "-", which a device name can be.
+        return "\x1f" if dialect_name == "cubrid" else None
 
     @property
     def path_keys_fold(self) -> bool:
-        """Whether this database compares path keys case- and trailing-space-insensitively (the
-        default collations of MySQL/MariaDB): two disk spellings can be one metadata key."""
-        return self._dialect_name in ("mysql", "mariadb")
+        """Whether two different spellings can be one path key here (see path_key)."""
+        return self._path_key is not None
 
     def _enc(self, value):
         return self._empty_sentinel if (self._empty_sentinel is not None and value == "") else value
@@ -911,30 +988,45 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return int(result or 0)
 
     def get_paths_latest_change_ids(self, owner_username: str, vault_id: str, paths: list) -> Dict[str, int]:
-        # Keyed by the spelling asked for. One grouped query (chunked) for all of them; a path it
-        # doesn't hand back under that exact spelling is then looked up on its own with the
-        # database's own equality ("max change_id WHERE path = :p") -- where the collation folds
-        # spellings together (case, accents, trailing spaces: MySQL/MariaDB defaults), or where
-        # the grouped rows came back spelled differently. That takes in every equal spelling:
-        # only ever more conservative, and nothing depends on which spelling a GROUP BY picks.
+        # Keyed by the spelling asked for. One grouped query (chunked) for all of them. Where the
+        # database compares paths exactly, a row comes back under the very spelling asked for.
+        # Where its collation folds spellings together (path_key: case, accents, trailing spaces
+        # -- MySQL/MariaDB), the rows come back under any equal spelling: each requested path gets
+        # the highest id among rows with its key (only ever more conservative). A row whose key
+        # matches no requested path means the collation folds wider than the key does: then the
+        # unplaced paths are looked up one by one with the database's own equality.
         if not paths:
             return {}
         wanted = list(dict.fromkeys(paths))
+        key = self.path_key
         out: Dict[str, int] = {}
         with self.engine.connect() as conn:
             unmatched = []
-            foreign = False
+            stray = False
             for i in range(0, len(wanted), 500):
                 chunk = wanted[i:i + 500]
                 rows = self._grouped_latest_rows(conn, owner_username, vault_id, chunk)
-                requested = set(chunk)
-                foreign = foreign or any(p not in requested for p in rows)
+                if key is None:
+                    requested = set(chunk)
+                    stray = stray or any(p not in requested for p in rows)
+                    for p in chunk:
+                        if p in rows:
+                            out[p] = rows[p]
+                        else:
+                            unmatched.append(p)
+                    continue
+                by_key: Dict[str, int] = {}
+                for p, change_id in rows.items():
+                    k = key(p)
+                    by_key[k] = max(by_key.get(k, 0), change_id)
+                requested_keys = {key(p) for p in chunk}
+                stray = stray or any(k not in requested_keys for k in by_key)
                 for p in chunk:
-                    if p in rows:
-                        out[p] = rows[p]
+                    if key(p) in by_key:
+                        out[p] = by_key[key(p)]
                     else:
                         unmatched.append(p)
-            if unmatched and (foreign or self.path_keys_fold):
+            if unmatched and stray:
                 for p in unmatched:
                     change_id = self._latest_change_id_for(conn, owner_username, vault_id, p)
                     if change_id is not None:
@@ -1039,23 +1131,33 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # A CONCURRENTLY build that failed part way leaves an INVALID index under the name, which
         # IF NOT EXISTS would then skip for good: dropped and rebuilt.
         # to_regclass resolves the name through search_path: this schema's index, not another's.
-        row = conn.execute(text(
-            "SELECT i.indisvalid FROM pg_index i "
-            "WHERE i.indexrelid = to_regclass('idx_change_log_owner_vault_path')"
-        )).first()
-        # CONCURRENTLY waits for every transaction that can see the table: a long one (an idle
-        # connection of an old instance mid rolling deploy) mustn't hang the startup.
-        conn.execute(text("SET lock_timeout = '10s'"))
+        # One instance at a time (a rolling deploy starts several): an index another instance is
+        # building is INVALID until it finishes, and must not be dropped under it. Not acquired:
+        # that instance does the upgrade.
+        got = conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _PG_INDEX_UPGRADE_LOCK}).first()
+        if not got or not got[0]:
+            logger.info("Another instance is upgrading idx_change_log_owner_vault_path; skipped here")
+            return
         try:
-            if row is not None and not row[0]:
-                conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS idx_change_log_owner_vault_path"))
-            conn.execute(text(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_change_log_owner_vault_path "
-                "ON vault_change_log (owner_username, vault_id, path, change_id)"
-            ))
+            row = conn.execute(text(
+                "SELECT i.indisvalid FROM pg_index i "
+                "WHERE i.indexrelid = to_regclass('idx_change_log_owner_vault_path')"
+            )).first()
+            # CONCURRENTLY waits for every transaction that can see the table: a long one (an idle
+            # connection of an old instance mid rolling deploy) mustn't hang the startup.
+            conn.execute(text("SET lock_timeout = '10s'"))
+            try:
+                if row is not None and not row[0]:
+                    conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS idx_change_log_owner_vault_path"))
+                conn.execute(text(
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_change_log_owner_vault_path "
+                    "ON vault_change_log (owner_username, vault_id, path, change_id)"
+                ))
+            finally:
+                # A session setting: the pooled connection would keep it for every later statement.
+                conn.execute(text("RESET lock_timeout"))
         finally:
-            # A session setting: the pooled connection would keep it for every later statement.
-            conn.execute(text("RESET lock_timeout"))
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_INDEX_UPGRADE_LOCK})
 
     def migrate_history_on_rename(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
         with self.engine.begin() as conn:

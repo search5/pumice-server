@@ -183,6 +183,8 @@ class _FakePgConn:
 
         class R:
             def first(self_inner):
+                if "pg_try_advisory_lock" in sql:
+                    return (True,)  # this instance does the upgrade (see test_round18)
                 return None if valid is None else (valid,)
         return R()
 
@@ -286,7 +288,7 @@ def test_the_postgres_index_check_is_scoped_to_the_current_schema():
     from pumice_server.repository import SqlAlchemyMetadataRepository
     conn = _FakePgConn(valid=None)
     SqlAlchemyMetadataRepository._upgrade_change_log_path_index_pg(conn)
-    assert "to_regclass" in conn.statements[0]
+    assert any("to_regclass" in s for s in conn.statements)
 
 
 class _CaseInsensitiveRepository(FakeRepository):

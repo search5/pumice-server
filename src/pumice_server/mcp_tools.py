@@ -161,7 +161,8 @@ def get_recent_notes(repository, owner_username: str, vault_id: str, limit: int 
     }
 
 
-def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, relative_path: str) -> str:
+def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, relative_path: str,
+                            must_exist: bool = True) -> str:
     """Resolves a note's live on-disk path under data_dir/vaults/<owner>/<vault_id>/ (the tree
     service.py's _scan_and_merge treats as a vault's current content -- distinct from history's
     per-version backup files). Rejects any relative_path that would escape that directory, via a
@@ -170,8 +171,10 @@ def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, r
     if not is_plain_vault_id(vault_id):
         raise ToolError(f"Invalid vault_id: '{vault_id}'")
     vault_dir = os.path.abspath(os.path.join(data_dir, "vaults", owner_username, vault_id))
-    # One of the owner's own vaults (its folder under vaults/<owner>/).
-    if not os.path.isdir(vault_dir):
+    # Reading: one of the owner's own vaults (its folder under vaults/<owner>/). A write may be the
+    # vault's first file (a new or just-purged vault) and creates the folder -- the plain-id and
+    # commonpath checks keep it inside the owner's vaults.
+    if must_exist and not os.path.isdir(vault_dir):
         raise ToolError(f"No vault '{vault_id}' for this account")
     full_path = os.path.abspath(os.path.join(vault_dir, relative_path))
     if os.path.commonpath([vault_dir, full_path]) != vault_dir:
@@ -488,9 +491,11 @@ def _rename_note_unlocked(
         # the download (and the client never deletes a non-indexed note path through the adapter).
         # The journal: delete(old_path) + create(new_path), matching
         # #14_옵시디언싱크_정렬_구현계획.md's journal design for renames.
+        # On a database holding both spellings as one key, the stored row is the moved note's own:
+        # only the journal says the old spelling is gone (case-sensitive devices drop it).
         if not one_key:
             batch.save_one(owner_username, vault_id, old_path, old_tombstone)
-            batch.record_change(owner_username, vault_id, old_path, old_tombstone)
+        batch.record_change(owner_username, vault_id, old_path, old_tombstone)
         batch.record_change(owner_username, vault_id, new_path, {
             "path": new_path,
             "modified_at_ms": old_meta["modified_at_ms"],

@@ -329,10 +329,20 @@ class SyncWsSession:
             return self._run_push(payload)
 
         handler = _REQUEST_HANDLERS.get(op)
+        stream_handler = _STREAM_HANDLERS.get(op)
+        if handler is not None or stream_handler is not None:
+            # Only the vault this session was authorized for at init: the owner resolved there is
+            # that vault's, and nothing re-checks access for another id (a collaborator on one
+            # shared vault must never reach the owner's others). No vaultId means this one.
+            if payload.get("vaultId") is None:
+                payload = {**payload, "vaultId": self.vault_id}
+            elif payload.get("vaultId") != self.vault_id:
+                self._send_error("PERMISSION_DENIED", f"{op} for another vault than this session's")
+                return None
+
         if handler is not None:
             return self._run_request(op, handler, payload)
 
-        stream_handler = _STREAM_HANDLERS.get(op)
         if stream_handler is not None:
             # Claimed synchronously (not inside the coroutine below) so a second streaming op
             # is rejected immediately, before any scheduling -- same as upload_begin's claim.

@@ -42,7 +42,7 @@ MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
 
 
-from .vault_paths import TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
+from .vault_paths import is_plain_vault_id, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
 TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
@@ -148,10 +148,14 @@ class SyncServiceServicer:
         # The shared temp dir's name, directly under vaults/, is never an owner's folder.
         if is_reserved_owner_name(owner_username):
             raise ValueError("Invalid owner")
-        owner_dir = os.path.join(self.vaults_dir, owner_username)
+        # One plain folder under the owner's: not ".", "..", a separator, or empty (which would name
+        # the owner's folder itself, or reach another owner's vaults).
+        if not is_plain_vault_id(vault_id):
+            raise ValueError("Invalid vault ID")
+        owner_dir = os.path.abspath(os.path.join(self.vaults_dir, owner_username))
         vault_path = os.path.abspath(os.path.join(owner_dir, vault_id))
-        # Security check: make sure vault_path is actually a subfolder of owner_dir
-        if not vault_path.startswith(os.path.abspath(owner_dir)):
+        # A path-component check, not a string prefix (".../alice" is a prefix of ".../alice2").
+        if vault_path == owner_dir or os.path.commonpath([owner_dir, vault_path]) != owner_dir:
             raise ValueError("Invalid vault ID")
         return vault_path
 
@@ -224,13 +228,14 @@ class SyncServiceServicer:
             # written in the locked save, in one commit. A folder that can't be listed is noted:
             # what's known under it isn't gone, only unreadable right now.
             unlisted: list = []
-            # Where the database holds path keys case- and trailing-space-insensitively (MySQL/
-            # MariaDB default collations), two disk spellings of one key are one metadata row: the
-            # recorded spelling is kept (else the first one seen), the other skipped -- no hash, no
-            # backup, no history or journal row for it, scan after scan.
-            fold = (lambda p: p.casefold().rstrip(" ")) if getattr(self.repository, "path_keys_fold", False) else None
-            recorded_by_key = {fold(p): p for p in metadata_files} if fold else {}
-            seen_by_key: dict = {}
+            # Where the database compares path keys loosely (repository.path_key: case, accents,
+            # trailing spaces -- the column's collation on MySQL/MariaDB), spellings with one key
+            # are one metadata row. Every disk spelling is listed first; per key one is kept: the
+            # recorded spelling if it's on disk, else the first (a case-only rename made outside
+            # sync: _merge_and_save renames the row rather than tombstoning it), the others
+            # skipped -- no hash, no backup, no history or journal row, scan after scan.
+            fold = getattr(self.repository, "path_key", None)
+            entries: list = []
             for root, dirs, files in os.walk(vault_path, onerror=lambda err: unlisted.append(err.filename)):
                 # Re-checked on entering: a fallback temp dir can have been unmarked (and empty)
                 # when its parent was listed, and marked + written to since.
@@ -267,62 +272,77 @@ class SyncServiceServicer:
                         file_rel == ".obsidian/workspace-mobile.json" or
                         file.startswith("._")):
                         continue
+                    entries.append((file_rel, os.path.join(root, file)))
 
-                    full_path = os.path.join(root, file)
-                    if fold:
-                        key = fold(file_rel)
-                        recorded = recorded_by_key.get(key)
-                        if recorded is not None and recorded != file_rel and os.path.exists(os.path.join(vault_path, recorded)):
-                            keep = recorded
-                        else:
-                            keep = seen_by_key.setdefault(key, file_rel)
-                        if keep != file_rel:
-                            logger.warning(f"Skipping {file_rel}: the database holds it as the same path as {keep} "
-                                           f"(a case/space-insensitive collation)")
-                            continue
-                    try:
-                        stat = os.stat(full_path)
-                        mtime_ms = int(stat.st_mtime * 1000)
-                        size = stat.st_size
+            # disk spelling -> the recorded spelling of its key (when they differ)
+            recorded_for: dict = {}
+            if fold:
+                recorded_by_key: dict = {}
+                for p, m in metadata_files.items():
+                    k = fold(p)
+                    # A live row wins over a tombstone of the same key.
+                    if k not in recorded_by_key or (metadata_files[recorded_by_key[k]].get("is_deleted") and not m.get("is_deleted")):
+                        recorded_by_key[k] = p
+                spellings_by_key: dict = {}
+                for file_rel, full_path in entries:
+                    spellings_by_key.setdefault(fold(file_rel), []).append((file_rel, full_path))
+                kept = []
+                for k, group in spellings_by_key.items():
+                    recorded = recorded_by_key.get(k)
+                    winner = next((e for e in group if e[0] == recorded), group[0])
+                    for other in group:
+                        if other is not winner:
+                            logger.warning(f"Skipping {other[0]}: the database holds it as the same path as {winner[0]} "
+                                           f"(its collation)")
+                    if recorded is not None and recorded != winner[0]:
+                        recorded_for[winner[0]] = recorded
+                    kept.append(winner)
+                entries = kept
 
-                        existing = metadata_files.get(file_rel)
-                        if (existing and
-                            not existing.get("is_deleted") and
-                            existing.get("modified_at_ms") == mtime_ms and
-                            existing.get("size_bytes") == size):
-                            content_hash = existing["content_hash"]
-                        else:
-                            content_hash = calculate_sha256(full_path)
+            for file_rel, full_path in entries:
+                try:
+                    stat = os.stat(full_path)
+                    mtime_ms = int(stat.st_mtime * 1000)
+                    size = stat.st_size
 
-                        current_files[file_rel] = {
-                            "path": file_rel,
-                            "modified_at_ms": mtime_ms,
-                            "size_bytes": size,
-                            "content_hash": content_hash,
-                            "is_deleted": False
-                        }
+                    existing = metadata_files.get(file_rel) or metadata_files.get(recorded_for.get(file_rel, ""))
+                    if (existing and
+                        not existing.get("is_deleted") and
+                        existing.get("modified_at_ms") == mtime_ms and
+                        existing.get("size_bytes") == size):
+                        content_hash = existing["content_hash"]
+                    else:
+                        content_hash = calculate_sha256(full_path)
 
-                        if not existing and not is_history_excluded_path(file_rel):
-                            try:
-                                timestamp = int(time.time() * 1000)
-                                backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                                os.makedirs(backup_dir, exist_ok=True)
-                                backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
+                    current_files[file_rel] = {
+                        "path": file_rel,
+                        "modified_at_ms": mtime_ms,
+                        "size_bytes": size,
+                        "content_hash": content_hash,
+                        "is_deleted": False
+                    }
 
-                                _backup_file(full_path, backup_file_path)
+                    if not existing and not is_history_excluded_path(file_rel):
+                        try:
+                            timestamp = int(time.time() * 1000)
+                            backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
+                            os.makedirs(backup_dir, exist_ok=True)
+                            backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
 
-                                # Recorded in the locked save (see _scan_and_merge), only if no
-                                # writer recorded the path meanwhile.
-                                first_scan.append((file_rel, mtime_ms, size, content_hash, backup_file_path))
-                            except Exception as backup_err:
-                                logger.error(f"First Scan: Failed to create backup version for {file_rel}: {backup_err}")
-                    except Exception as e:
-                        # Not readable right now (permissions, a lock, a network blip): it isn't
-                        # gone, so it keeps what was known -- never a tombstone for every device.
-                        logger.warning(f"Error scanning file {full_path}: {e}")
-                        known = metadata_files.get(file_rel)
-                        if known is not None:
-                            current_files[file_rel] = _meta_fields(known)
+                            _backup_file(full_path, backup_file_path)
+
+                            # Recorded in the locked save (see _scan_and_merge), only if no
+                            # writer recorded the path meanwhile.
+                            first_scan.append((file_rel, mtime_ms, size, content_hash, backup_file_path))
+                        except Exception as backup_err:
+                            logger.error(f"First Scan: Failed to create backup version for {file_rel}: {backup_err}")
+                except Exception as e:
+                    # Not readable right now (permissions, a lock, a network blip): it isn't
+                    # gone, so it keeps what was known -- never a tombstone for every device.
+                    logger.warning(f"Error scanning file {full_path}: {e}")
+                    known = metadata_files.get(file_rel)
+                    if known is not None:
+                        current_files[file_rel] = _meta_fields(known)
             for folder in unlisted:
                 if not folder:
                     continue
@@ -382,7 +402,27 @@ class SyncServiceServicer:
         for path, meta in current_files.items():
             merged_files[path] = meta
 
+        # Where the database holds spellings with one key as one row (repository.path_key), a
+        # recorded spelling whose key is on disk under another spelling was renamed outside sync
+        # (a case-only rename): its row and history move to the disk spelling -- never a tombstone
+        # (on that database it would be the same row as the file's) -- and the old spelling is
+        # journaled deleted, so case-sensitive devices drop it.
+        fold = getattr(self.repository, "path_key", None)
+        renamed: dict = {}
+        if fold:
+            current_by_key = {fold(p): p for p in current_files}
+            for path, old_meta in metadata_files.items():
+                if path in current_files:
+                    continue
+                new_path = current_by_key.get(fold(path))
+                if new_path is not None and new_path not in metadata_files:
+                    renamed[path] = (new_path, old_meta)
+
         for path, old_meta in metadata_files.items():
+            if path in renamed:
+                continue
+            if fold and path not in current_files and fold(path) in {fold(p) for p in current_files}:
+                continue  # one key with a file on disk: never a tombstone over it
             if path not in current_files:
                 if not old_meta.get("is_deleted"):
                     # Missing from the actual directory but not marked deleted in metadata -> treat as newly deleted
@@ -428,11 +468,21 @@ class SyncServiceServicer:
         # rewriting every file of the vault on each no-op poll would hold the lock for nothing.
         stale = {path: meta for path, meta in merged_files.items()
                  if _stored_fields(metadata_files.get(path)) != _stored_fields(meta)}
+        renamed_away = {}
+        for old_path, (new_path, old_meta) in renamed.items():
+            if not old_meta.get("is_deleted"):
+                renamed_away[old_path] = {"path": old_path, "modified_at_ms": int(time.time() * 1000), "size_bytes": 0,
+                                          "content_hash": "", "is_deleted": True}
         with self.repository.batch() as batch:
+            for old_path, (new_path, _old) in renamed.items():
+                batch.migrate_history_on_rename(owner_username, vault_id, old_path, new_path)
             if stale:
                 batch.save_all(owner_username, vault_id, stale)
+            for old_path, tomb in renamed_away.items():
+                batch.record_change(owner_username, vault_id, old_path, tomb)
             for changed_path, changed_meta in changed.items():
                 batch.record_change(owner_username, vault_id, changed_path, changed_meta)
+        changed = {**renamed_away, **changed}
         for changed_path, changed_meta in changed.items():
             if recorded is not None:
                 recorded.append(changed_path)
