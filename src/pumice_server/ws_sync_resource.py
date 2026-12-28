@@ -431,8 +431,8 @@ class SyncWsSession:
         the client to send exactly one raw binary frame with the whole file, which
         finalize_pushed_file() verifies and writes."""
         vault_id = payload.get("vaultId", self.vault_id or "")
-        rel_path = payload.get("path", "")
-        content_hash = payload.get("contentHash", "")
+        rel_path = _str_or_empty(payload.get("path"))
+        content_hash = _str_or_empty(payload.get("contentHash"))
         size_bytes = payload.get("sizeBytes", 0)
         modified_at_ms = payload.get("modifiedAtMs", 0)
         # Only bookmarks.json / community-plugins.json pushes carry this (see config_merge.py).

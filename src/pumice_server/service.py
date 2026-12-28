@@ -45,23 +45,21 @@ def _backup_file(src_path: str, dst_path: str) -> None:
         _copy_whole(src_path, dst_path)
 
 
-def _remove_quietly(path) -> None:
-    if path:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-
-
 def _copy_whole(src_path: str, dst_path: str) -> None:
+    # The bytes, whole or not at all; then the times and mode, best effort (a CIFS/NFS mount can
+    # refuse chmod/utime -- the copy is still a good backup).
     try:
-        shutil.copy2(src_path, dst_path)
+        shutil.copyfile(src_path, dst_path)
     except BaseException:
         try:
             os.remove(dst_path)
         except OSError:
             pass
         raise
+    try:
+        shutil.copystat(src_path, dst_path)
+    except OSError:
+        pass
 
 MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
@@ -556,10 +554,20 @@ class SyncServiceServicer:
                                  old_meta: Optional[dict], c_time: int, s_time: int,
                                  device_name: str, user_name: str, expected_hash: Optional[str]) -> dict:
         file_path = os.path.join(vault_path, path)
+        try:
+            os.stat(file_path)
+            present = True
+        except (FileNotFoundError, NotADirectoryError):
+            present = False
+        except OSError as e:
+            # Can't tell (permissions, a network-mount blip): not deleted -- never a tombstone
+            # without the check and the backup.
+            logger.warning(f"Delete of {path}: could not stat the file ({e}); not deleted")
+            return {"refused": True, "current": old_meta}
         # A conditional delete: only the version that was checked. Anything written since (another
         # device's upload) is left alone -- the refusal carries that version's metadata so the
         # caller can send the client what's actually there.
-        if expected_hash is not None and os.path.exists(file_path):
+        if expected_hash is not None and present:
             try:
                 # Not re-hashed when the file is exactly as last recorded (size and mtime) with that
                 # hash -- this runs under the path lock, and a big file would hold the vault up.
@@ -587,7 +595,7 @@ class SyncServiceServicer:
                     "path": path, "modified_at_ms": int(stat.st_mtime * 1000), "size_bytes": stat.st_size,
                     "content_hash": current_hash, "is_deleted": False,
                 }}
-        if os.path.exists(file_path):
+        if present:
             # Back up the last physical version right before deleting it. A backup that fails
             # (disk full, permissions, ...) refuses the delete (below): no copy would be left.
             # Its history rows are only written once the file is actually gone: a refused delete
@@ -962,7 +970,9 @@ class SyncServiceServicer:
             base_dir = self._merge_base_dir(owner_username, vault_id, rel_path)
             os.makedirs(base_dir, exist_ok=True)
             target = os.path.join(base_dir, content_hash)
-            if not os.path.exists(target):
+            if os.path.exists(target):
+                os.utime(target)  # written again just now: the newest, not pruned as old
+            else:
                 # Whole or not at all: a cut-short base would read as empty and bring back
                 # every entry a device deleted.
                 partial = f"{target}.{secrets.token_hex(4)}.part"
@@ -1128,21 +1138,18 @@ class SyncServiceServicer:
                     logger.error(f"Failed to create backup version for {rel_path}: {backup_err}")
                     backup_file_path = None
 
-            try:
-                with self.repository.batch() as batch:
-                    batch.save_one(owner_username, vault_id, rel_path, meta)
-                    batch.record_change(owner_username, vault_id, rel_path, meta)
-                    if backup_file_path:
-                        batch.add_history(
-                            owner_username=owner_username, vault_id=vault_id, path=rel_path,
-                            modified_at_ms=modified_at_ms, size_bytes=len(data),
-                            content_hash=calculated_hash, backup_file_path=backup_file_path,
-                            device_name=device_name, user_name=user_name,
-                        )
-            except Exception:
-                _remove_quietly(backup_file_path)  # no row points at it
-                raise
-
+            # A failed batch keeps the backup: the commit may have gone through (a connection
+            # lost on its reply) and a row points at it; if not, a purge removes it with the vault.
+            with self.repository.batch() as batch:
+                batch.save_one(owner_username, vault_id, rel_path, meta)
+                batch.record_change(owner_username, vault_id, rel_path, meta)
+                if backup_file_path:
+                    batch.add_history(
+                        owner_username=owner_username, vault_id=vault_id, path=rel_path,
+                        modified_at_ms=modified_at_ms, size_bytes=len(data),
+                        content_hash=calculated_hash, backup_file_path=backup_file_path,
+                        device_name=device_name, user_name=user_name,
+                    )
             if self.change_notifier is not None:
                 self.change_notifier.notify_change(owner_username, vault_id, meta)
 
@@ -1229,21 +1236,18 @@ class SyncServiceServicer:
                 logger.error(f"Failed to create backup version for deduped {rel_path}: {backup_err}")
                 backup_file_path = None
 
-        try:
-            with self.repository.batch() as batch:
-                batch.save_one(owner_username, vault_id, rel_path, meta)
-                batch.record_change(owner_username, vault_id, rel_path, meta)
-                if backup_file_path:
-                    batch.add_history(
-                        owner_username=owner_username, vault_id=vault_id, path=rel_path,
-                        modified_at_ms=modified_at_ms, size_bytes=meta["size_bytes"],
-                        content_hash=meta["content_hash"], backup_file_path=backup_file_path,
-                        device_name=device_name, user_name=user_name,
-                    )
-        except Exception:
-            _remove_quietly(backup_file_path)  # no row points at it
-            raise
-
+        # A failed batch keeps the backup: the commit may have gone through (a connection
+        # lost on its reply) and a row points at it; if not, a purge removes it with the vault.
+        with self.repository.batch() as batch:
+            batch.save_one(owner_username, vault_id, rel_path, meta)
+            batch.record_change(owner_username, vault_id, rel_path, meta)
+            if backup_file_path:
+                batch.add_history(
+                    owner_username=owner_username, vault_id=vault_id, path=rel_path,
+                    modified_at_ms=modified_at_ms, size_bytes=meta["size_bytes"],
+                    content_hash=meta["content_hash"], backup_file_path=backup_file_path,
+                    device_name=device_name, user_name=user_name,
+                )
         if self.change_notifier is not None:
             self.change_notifier.notify_change(owner_username, vault_id, meta)
         return True
@@ -1598,9 +1602,12 @@ class SyncServiceServicer:
                         finally:
                             # Every bookmarks/community-plugins version kept as a merge base: the
                             # vault's data too, removed even if the folder above wasn't fully.
-                            merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
-                            if os.path.isdir(merge_bases):
-                                shutil.rmtree(merge_bases, onexc=log_leftover)
+                            # And the vault's history folder whole: backups no row names (kept as a
+                            # deleted file's only copy, or after a failed commit) are its data too.
+                            for leftover in (os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id),
+                                             os.path.join(self.data_dir, "history", owner_username, request.vault_id)):
+                                if os.path.isdir(leftover):
+                                    shutil.rmtree(leftover, onexc=log_leftover)
                     finally:
                         # Once it's done (or failed half way): a walk that began meanwhile saw the
                         # old count, so its save re-checks the files it found.

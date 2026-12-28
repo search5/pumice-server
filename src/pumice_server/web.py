@@ -15,7 +15,7 @@ from pyramid.config import Configurator
 from pyramid.response import Response
 from pyramid.view import view_config
 
-from .repository import CustomDomainAlreadyClaimedError
+from .repository import NAME_COLUMN_WIDTH, CustomDomainAlreadyClaimedError
 from .vault_paths import is_plain_owner_name
 from .plugin_registry import discover_plugins
 from .plugin_loader import load_plugin_autofill_paths, load_plugin_config_fields, run_enabled_plugins, suggest_plugin_autofill
@@ -2397,6 +2397,7 @@ def user_device_create_view(request):
             return Response(status=400, body=json.dumps({"error": "Missing device_name"}).encode("utf-8"), content_type="application/json")
 
         session_token = secrets.token_hex(32)
+        device_name = device_name[:NAME_COLUMN_WIDTH]  # as stored
         request.repository.create_device_token(session_token, user_info["username"], device_name, int(time.time() * 1000))
         logger.info(f"User '{user_info['username']}' created a new device token for '{device_name}'.")
         return {"ok": True, "device_token": session_token, "device_name": device_name}
