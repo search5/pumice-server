@@ -111,3 +111,43 @@ def test_a_skipped_paths_row_is_tombstoned_once_it_is_a_folder(tmp_path):
     (note.parent / ".trash" / "n.md").mkdir(parents=True)
     servicer._scan_and_merge(str(note.parent), "alice", "vault1")
     assert r.load_one("alice", "vault1", ".trash/n.md")["is_deleted"] is True
+
+
+# Round 36 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_skipped_paths_row_is_kept_when_checking_it_errors(tmp_path, monkeypatch):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    meta = {"path": ".trash/old.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "vault1", ".trash/old.md", meta)
+    real_lstat = os.lstat
+
+    def lstat(p, *a, **k):
+        if str(p).endswith(".trash/old.md"):
+            raise PermissionError("blip")
+        return real_lstat(p, *a, **k)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    servicer._scan_and_merge(str(note.parent), "alice", "vault1")
+    assert r.load_one("alice", "vault1", ".trash/old.md")["is_deleted"] is False
+
+
+def test_an_old_row_named_like_the_marker_is_kept(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    (note.parent / "notes").mkdir()
+    (note.parent / "notes" / ".pumice-owned").write_text("user file")
+    meta = {"path": "notes/.pumice-owned", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "vault1", "notes/.pumice-owned", meta)
+    servicer._scan_and_merge(str(note.parent), "alice", "vault1")
+    assert r.load_one("alice", "vault1", "notes/.pumice-owned")["is_deleted"] is False
+
+
+def test_downloads_never_stream_the_servers_temp_files(tmp_path):
+    make_vault(tmp_path, files={"a.md": b"x", "sub/.pumice-tmp-ab/.pumice-owned": b"",
+                                "sub/.pumice-tmp-ab/upload-1": b"half"})
+    servicer = SyncServiceServicer(data_dir=str(tmp_path), repository=FakeRepository())
+    context = FakeContext()
+    asyncio.run(servicer.DownloadFiles(wire_types.DownloadBatchRequest(
+        vault_id="vault1", paths=["sub/.pumice-tmp-ab/upload-1", "a.md"]), context))
+    assert paths_with_eof(context) == {"a.md"}

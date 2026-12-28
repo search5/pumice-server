@@ -5,6 +5,7 @@ import os
 import posixpath
 import re
 import shutil
+import stat as stat_module
 import time
 import hashlib
 import logging
@@ -105,11 +106,22 @@ def _scan_excluded(rel_path: str) -> bool:
     known of it -- the walk not seeing it is no deletion (never a tombstone for every device)."""
     parts = rel_path.split("/")
     name = parts[-1]
-    if name.startswith("._") or ".git" in parts[:-1]:
+    if name.startswith("._") or name == TEMP_DIR_MARKER or ".git" in parts[:-1]:
         return True
     if rel_path in (".obsidian/workspace", ".obsidian/workspace.json", ".obsidian/workspace-mobile.json"):
         return True
     return any(rel_path.startswith(d + "/") for d in (".trash", ".obsidian/cache", ".obsidian/plugins/pumice"))
+
+
+def _still_a_file(full_path: str) -> bool:
+    # Gone only when it really is: not there, or now something other than a file. Any other error
+    # (permissions, a network-mount blip) keeps it -- never a tombstone for every device.
+    try:
+        return not stat_module.S_ISDIR(os.lstat(full_path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
 
 
 def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
@@ -349,7 +361,7 @@ class SyncServiceServicer:
                 # Still a file on disk: kept as known. Gone (or now a folder): the ordinary
                 # missing-file tombstone below.
                 if (path not in current_files and _scan_excluded(path)
-                        and os.path.isfile(os.path.join(vault_path, path))):
+                        and _still_a_file(os.path.join(vault_path, path))):
                     current_files[path] = _meta_fields(known)
             for folder in unlisted:
                 if not folder:
@@ -1206,6 +1218,8 @@ class SyncServiceServicer:
             logger.error(f"DownloadFiles ownership check failed for vault {vault_id}: {e}")
             return
 
+        if not writable_target(vault_path, rel_path):
+            return  # the server's temp files (and their marker) are no vault file
         file_path = os.path.join(vault_path, rel_path)
         file_meta = self.repository.load_one(owner_username, vault_id, rel_path)
 
@@ -1488,19 +1502,19 @@ class SyncServiceServicer:
                             except Exception as backup_err:
                                 logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
 
-                        def log_leftover(_func, path, exc_info):
-                            if not issubclass(exc_info[0], FileNotFoundError):
-                                logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path}: {exc_info[1]}")
+                        def log_leftover(_func, path, exc):
+                            if not isinstance(exc, FileNotFoundError):
+                                logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path}: {exc}")
 
                         try:
                             if os.path.exists(vault_path):
-                                shutil.rmtree(vault_path, onerror=log_leftover)
+                                shutil.rmtree(vault_path, onexc=log_leftover)
                         finally:
                             # Every bookmarks/community-plugins version kept as a merge base: the
                             # vault's data too, removed even if the folder above wasn't fully.
                             merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
                             if os.path.isdir(merge_bases):
-                                shutil.rmtree(merge_bases, onerror=log_leftover)
+                                shutil.rmtree(merge_bases, onexc=log_leftover)
                     finally:
                         # Once it's done (or failed half way): a walk that began meanwhile saw the
                         # old count, so its save re-checks the files it found.
