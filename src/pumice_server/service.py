@@ -85,8 +85,12 @@ def _stored_fields(meta: Optional[dict]):
 
 def _storable_path(repository, rel_path: str) -> bool:
     # Where the database's exact collation still compares space-padded ('a.md' = 'a.md '), a path
-    # ending in a space would share a key with the one without it: refused, never stored.
-    return not (getattr(repository, "pads_trailing_spaces", False) and rel_path.endswith(" "))
+    # ending in a space would share a key with the one without it: refused, never stored. A path
+    # longer (in UTF-8 bytes) than the path columns hold is refused too, never truncated.
+    if getattr(repository, "pads_trailing_spaces", False) is True and rel_path.endswith(" "):
+        return False
+    limit = getattr(repository, "max_path_bytes", None)
+    return not (isinstance(limit, int) and len(rel_path.encode("utf-8")) > limit)
 
 
 def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
