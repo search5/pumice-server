@@ -68,3 +68,41 @@ def test_mcp_changes_a_bookmarks_json_outside_the_config_folder(tmp_path):
     (tmp_path / "vaults" / "alice" / "notes").mkdir(parents=True)
     assert resolve_vault_file_path(str(tmp_path), "alice", "notes", "research/bookmarks.json",
                                    must_exist=False, changing=True).endswith("research/bookmarks.json")
+
+
+# Round 33 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_skipped_paths_row_is_tombstoned_once_its_file_is_gone(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    meta = {"path": ".trash/old.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "vault1", ".trash/old.md", meta)
+    servicer._scan_and_merge(str(note.parent), "alice", "vault1")  # no .trash/old.md on disk
+    assert r.load_one("alice", "vault1", ".trash/old.md")["is_deleted"] is True
+
+
+def test_purge_removes_merge_bases_even_if_the_vault_folder_wont_go(tmp_path, monkeypatch):
+    import shutil
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b"{}", "h1")
+    base_dir = os.path.join(str(tmp_path), "merge_bases", "alice", "vault1")
+    real = shutil.rmtree
+
+    def rmtree(p, *a, **k):
+        if str(p).endswith(os.path.join("vaults", "alice", "vault1")):
+            raise OSError("busy")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
+    assert not os.path.exists(base_dir)
+
+
+def test_mcp_refuses_a_differently_cased_merged_settings_file(tmp_path):
+    import pytest
+    from pumice_server.mcp_tools import ToolError
+    (tmp_path / "vaults" / "alice" / "notes").mkdir(parents=True)
+    with pytest.raises(ToolError):
+        resolve_vault_file_path(str(tmp_path), "alice", "notes", ".obsidian/Bookmarks.json",
+                                must_exist=False, changing=True)
