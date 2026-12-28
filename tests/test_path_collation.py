@@ -71,40 +71,14 @@ def test_non_path_columns_keep_their_collation(repo):
     assert "COLLATE" not in line
 
 
-# ─── which exact collation (MySQL/MariaDB) ───────────────────────────────────────────────────
-
-
-class _CollationConn:
-    def __init__(self, available):
-        self.available = set(available)
-
-    def execute(self, stmt, params=None):
-        sql = str(stmt)
-        name = (params or {}).get("name")
-        rows = [(name,)] if name in self.available else []
-
-        class R:
-            def first(self_inner):
-                return rows[0] if rows else None
-        return R()
-
-
-@pytest.mark.parametrize("available,expected", [
-    ({"utf8mb4_0900_bin", "utf8mb4_bin"}, ("utf8mb4_0900_bin", False)),  # MySQL 8: NO PAD
-    ({"utf8mb4_nopad_bin", "utf8mb4_bin"}, ("utf8mb4_nopad_bin", False)),  # MariaDB: NO PAD
-    ({"utf8mb4_bin"}, ("utf8mb4_bin", True)),  # older: PAD SPACE
-])
-def test_mysql_prefers_a_no_pad_binary_collation(available, expected):
-    assert SqlAlchemyMetadataRepository._mysql_exact_collation(_CollationConn(available)) == expected
+# ─── which exact collation, converting existing columns ──────────────────────────────────────
+# Decided by probing the database, not by names: see test_round20.py (FakeMySQL / FakePG).
 
 
 def test_other_dialects_pad_or_not():
     assert SqlAlchemyMetadataRepository._pads_for("postgresql") is False
     assert SqlAlchemyMetadataRepository._pads_for("sqlite") is False
     assert SqlAlchemyMetadataRepository._pads_for("cubrid") is True  # utf8_bin compares space-padded
-
-
-# ─── converting an existing database ─────────────────────────────────────────────────────────
 
 
 class _RecordingConn:
@@ -134,36 +108,6 @@ def _alters(conn):
     return [s for s, _ in conn.statements if s.lstrip().upper().startswith("ALTER TABLE")]
 
 
-def test_mysql_converts_a_case_insensitive_path_column(repo):
-    conn = _RecordingConn({"information_schema.COLUMNS": lambda p: [("utf8mb4_general_ci", "NO")]})
-    repo._upgrade_path_collations(conn, "mysql", "utf8mb4_0900_bin")
-    alters = _alters(conn)
-    assert len(alters) == sum(len(c) for c in PATH_COLUMNS.values())
-    assert any("MODIFY COLUMN `path` VARCHAR(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL" in a for a in alters)
-
-
-def test_mysql_leaves_an_already_exact_column_alone(repo):
-    conn = _RecordingConn({"information_schema.COLUMNS": lambda p: [("utf8mb4_0900_bin", "NO")]})
-    repo._upgrade_path_collations(conn, "mysql", "utf8mb4_0900_bin")
-    assert _alters(conn) == []
-
-
-def test_mysql_keeps_a_nullable_column_nullable(repo):
-    conn = _RecordingConn({"information_schema.COLUMNS": lambda p: [("utf8mb4_general_ci", "YES" if p.get("c") == "related_path" else "NO")]})
-    repo._upgrade_path_collations(conn, "mysql", "utf8mb4_0900_bin")
-    related = [a for a in _alters(conn) if "`related_path`" in a]
-    assert related and related[0].rstrip().endswith("NULL") and "NOT NULL" not in related[0]
-
-
-def test_postgres_converts_only_a_nondeterministic_column(repo):
-    det = _RecordingConn({"pg_collation": [(True,)]})
-    repo._upgrade_path_collations(det, "postgresql", None)
-    assert _alters(det) == []
-    nondet = _RecordingConn({"pg_collation": [(False,)]})
-    repo._upgrade_path_collations(nondet, "postgresql", None)
-    assert any('ALTER COLUMN "path" TYPE VARCHAR(500) COLLATE "C"' in a for a in _alters(nondet))
-
-
 def test_cubrid_converts_a_non_binary_path_column(repo):
     conn = _RecordingConn({"SHOW FULL COLUMNS": lambda p: [("path", "VARCHAR(500)", "utf8_en_ci", "NO"), ("related_path", "VARCHAR(500)", "utf8_en_ci", "YES"), ("alias_path", "VARCHAR(500)", "utf8_en_ci", "NO")]})
     repo._upgrade_path_collations(conn, "cubrid", "utf8_bin")
@@ -172,17 +116,14 @@ def test_cubrid_converts_a_non_binary_path_column(repo):
 
 
 def test_a_failed_conversion_is_logged_and_the_rest_still_run(repo, caplog):
-    class Failing(_RecordingConn):
-        def execute(self, stmt, params=None):
-            if str(stmt).lstrip().upper().startswith("ALTER TABLE") and "file_metadata" in str(stmt):
-                raise RuntimeError("lock wait timeout")
-            return super().execute(stmt, params)
-
-    conn = Failing({"information_schema.COLUMNS": lambda p: [("utf8mb4_general_ci", "NO")]})
+    from test_round20 import FakeMySQL, _all_columns
+    conn = FakeMySQL(_all_columns())
+    conn.fail_alter = {("file_metadata", "path")}
     with caplog.at_level("INFO"):
-        repo._upgrade_path_collations(conn, "mysql", "utf8mb4_0900_bin")
+        state = repo._upgrade_path_collations(conn, "mysql", "utf8mb4_0900_bin")
     assert any(r.levelname == "ERROR" and "file_metadata" in r.getMessage() for r in caplog.records)
     assert any("vault_change_log" in a for a in _alters(conn))
+    assert state[("file_metadata", "path")][0] is False
 
 
 # ─── no emulation left ───────────────────────────────────────────────────────────────────────

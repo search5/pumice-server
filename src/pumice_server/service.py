@@ -706,7 +706,10 @@ class SyncServiceServicer:
                     conditional = bool(base_hash) or bool(local_hash) or synced_change_id is not None
                     if conditional:
                         allowed = s_hash in {h for h in (base_hash, local_hash) if h}
-                        if not allowed and synced_change_id:
+                        # By cursor only where the key columns compare exactly: otherwise a path's
+                        # change rows can be filed under another spelling, and "unchanged since the
+                        # cursor" can't be trusted (degraded mode -- only a matching hash deletes).
+                        if not allowed and synced_change_id and getattr(self.repository, "exact_paths", True):
                             # A device that never fully synced (0) has seen nothing -- including a
                             # path with no recorded change at all (e.g. one predating the journal).
                             allowed = path_change_ids.get(path, 0) <= synced_change_id
@@ -775,7 +778,12 @@ class SyncServiceServicer:
                 if not current.get("is_deleted") and sent & had.get(path, set()):
                     conflicts.append(path)
 
+        # Never asked for as an upload: a path the store can't hold (refused by every writer).
+        rejected_paths = [p for p in need_upload if not _storable_path(self.repository, p)]
+        if rejected_paths:
+            need_upload = [p for p in need_upload if _storable_path(self.repository, p)]
         return wire_types.DeltaResponse(
+            rejected_paths=rejected_paths,
             need_upload=need_upload,
             need_download=need_download,
             conflicts=conflicts,

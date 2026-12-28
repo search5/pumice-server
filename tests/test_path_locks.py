@@ -55,7 +55,8 @@ def test_the_same_path_waits():
 
 
 def test_differently_written_paths_of_one_file_share_a_lock():
-    for other in ("notes//a.md", "./notes/a.md", "/notes/a.md", "notes\\a.md", "Notes/A.md"):
+    # (A backslash is a filename character, not a separator: see test_round20.)
+    for other in ("notes//a.md", "./notes/a.md", "/notes/a.md", "Notes/A.md"):
         assert not _runs_while_held(path_locks.path_lock("alice", "vault1", "notes/a.md"),
                                     _take(lambda: path_locks.path_lock("alice", "vault1", other))), other
 

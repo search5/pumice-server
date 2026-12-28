@@ -144,12 +144,17 @@ async def _handle_delta(session: "SyncWsSession", payload: dict):
         synced_change_stamp=_int_or_none(payload.get("syncedChangeStamp")),
     )
     response = await session.servicer.Delta(request, WsServicerContext(session))
-    return "delta_res", {
+    return "delta_res", _delta_response_to_dict(response)
+
+
+def _delta_response_to_dict(response: "wire_types.DeltaResponse") -> dict:
+    return {
         "needUpload": list(response.need_upload),
         "needDownload": [_file_meta_to_dict(m) for m in response.need_download],
         "conflicts": list(response.conflicts),
         "latestChangeId": response.latest_change_id,
         "latestChangeStamp": response.latest_change_stamp,
+        "rejectedPaths": list(response.rejected_paths),
     }
 
 

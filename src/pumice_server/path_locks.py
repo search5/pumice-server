@@ -10,8 +10,11 @@ vault can't starve it).
 Both are reentrant for the holding thread, and a vault-lock holder may take path locks. Taking
 the vault lock while holding a path lock is refused (RuntimeError) -- that upgrade would
 deadlock against another thread doing the same. Several paths are taken in one fixed order.
-Paths are normalized (separators, "." and "..", case) so two spellings of one file can't take
-different locks. Entries are dropped once nobody holds or waits for them.
+Lock keys follow the service's path rules: a backslash is an ordinary filename character (as in
+safe_rel_path), "." / ".." / repeated slashes are normalized, and keys are compared
+case-insensitively -- deliberately: on a case-insensitive disk "A.md" and "a.md" are one file, so
+they must share a lock (on a case-sensitive one that only costs an occasional needless wait).
+Entries are dropped once nobody holds or waits for them.
 
 In-process only: the server is meant to run as a single process per data_dir/database.
 """
@@ -36,7 +39,9 @@ class _VaultLock:
 
 
 def _key(path: str) -> str:
-    p = posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+    # No backslash conversion: "a\\b.md" and "a/b.md" are different files (see module docstring).
+    # casefold: a deliberate guard for case-insensitive disks, not a DB rule.
+    p = posixpath.normpath(path).lstrip("/")
     return p.casefold()
 
 
