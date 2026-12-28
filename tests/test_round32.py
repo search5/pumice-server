@@ -326,3 +326,43 @@ def test_a_non_string_hash_is_no_hash():
     from pumice_server.ws_sync_resource import _file_meta_from_dict
     m = _file_meta_from_dict({"path": "a.md", "isDeleted": True, "baseHash": ["x"], "localHash": {"a": 1}})
     assert m.base_hash == "" and m.local_hash == ""
+
+
+# Round 41 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_backup_cut_short_is_removed_when_the_delete_is_refused(tmp_path, monkeypatch):
+    import hashlib
+    import pumice_server.service as service_mod
+    from test_service_conditional_delete import delta, tombstone
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    before = set((tmp_path / "history").rglob("*.bak"))
+
+    def half_backup(src, dst):
+        with open(dst, "wb") as f:
+            f.write(b"x")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service_mod, "_backup_file", half_backup)
+    delta(servicer, [tombstone(base_hash=hashlib.sha256(b"server version").hexdigest())])
+    assert note.exists()
+    assert set((tmp_path / "history").rglob("*.bak")) == before
+
+
+def test_an_old_part_file_isnt_a_kept_merge_base_version(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    base_dir = servicer._merge_base_dir("alice", "vault1", ".obsidian/bookmarks.json")
+    os.makedirs(base_dir)
+    part = os.path.join(base_dir, "h0.abcd.part")
+    open(part, "wb").close()
+    os.utime(part, (1, 1))
+    servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b"{}", "h1")
+    assert not os.path.exists(part)
+
+
+def test_only_a_real_true_is_deleted_and_a_path_is_a_string():
+    from pumice_server.ws_sync_resource import _file_meta_from_dict
+    assert _file_meta_from_dict({"path": "a.md", "isDeleted": "false"}).is_deleted is False
+    assert _file_meta_from_dict({"path": "a.md", "isDeleted": True}).is_deleted is True
+    assert _file_meta_from_dict({"path": ["a"]}).path == ""

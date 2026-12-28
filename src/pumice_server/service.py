@@ -565,11 +565,12 @@ class SyncServiceServicer:
                     "content_hash": current_hash, "is_deleted": False,
                 }}
         if os.path.exists(file_path):
-            # Back up the last physical version right before deleting it. Kept as its own
-            # try/except so a backup failure (disk full, permissions, ...) never blocks the delete.
+            # Back up the last physical version right before deleting it. A backup that fails
+            # (disk full, permissions, ...) refuses the delete (below): no copy would be left.
             # Its history rows are only written once the file is actually gone: a refused delete
             # leaves the history as it was.
             backup = None
+            backup_file_path = None
             try:
                 stat = os.stat(file_path)
                 old_mtime = old_meta.get("modified_at_ms") if old_meta else int(stat.st_mtime * 1000)
@@ -585,6 +586,11 @@ class SyncServiceServicer:
                 # Without its backup the delete would leave no copy anywhere: refused, so the
                 # client gets the file back (and can delete it again once the backup works).
                 logger.error(f"Failed to create backup before deletion of {path}, delete refused: {backup_err}")
+                if backup_file_path and os.path.exists(backup_file_path):
+                    try:
+                        os.remove(backup_file_path)  # a copy cut short (no row points at it)
+                    except OSError:
+                        pass
                 return {"refused": True, "current": old_meta}
 
             try:
@@ -947,7 +953,18 @@ class SyncServiceServicer:
                 finally:
                     if os.path.exists(partial):
                         os.remove(partial)
-            versions = sorted((os.path.join(base_dir, n) for n in os.listdir(base_dir)), key=os.path.getmtime)
+            # (A ".part" is no version: never one of the kept ones. One left by a crash -- over an
+            # hour old, so no write in progress -- is removed.)
+            for n in os.listdir(base_dir):
+                if n.endswith(".part"):
+                    part = os.path.join(base_dir, n)
+                    try:
+                        if time.time() - os.path.getmtime(part) > TEMP_MAX_AGE_SECONDS:
+                            os.remove(part)
+                    except OSError:
+                        pass
+            versions = sorted((os.path.join(base_dir, n) for n in os.listdir(base_dir) if not n.endswith(".part")),
+                              key=os.path.getmtime)
             cutoff = time.time() - MERGE_BASE_RETENTION_SECONDS
             for old in versions[:-50]:
                 if os.path.getmtime(old) < cutoff:
