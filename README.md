@@ -74,7 +74,7 @@ See `.env.example` for the full list. The important ones:
 
 - `ADMIN_USER` / `ADMIN_PASSWORD` — required. Seeds the first (admin) account on first startup.
 - `DB_TYPE`:
-  - `sqlite` (default) — zero setup, a local file.
+  - `sqlite` (default) — zero setup, a local file. For personal use and testing; a server shared by many users should use PostgreSQL or MariaDB.
   - `mysql` / `mariadb` / `postgresql` / `cubrid` — point `DB_HOST`/`DB_PORT`/`DB_USER`/
     `DB_PASSWORD`/`DB_NAME` at an external database server.
 

@@ -77,7 +77,7 @@ CUBRID 서비스는 비어있는 상태로 시작합니다 -- 기존에 이미 �
 
 - `ADMIN_USER` / `ADMIN_PASSWORD` — 필수. 첫 시작 시 최초(관리자) 계정을 만드는 데 사용됩니다.
 - `DB_TYPE`:
-  - `sqlite` (기본값) — 별도 설정 없이 로컬 파일 하나로 동작.
+  - `sqlite` (기본값) — 별도 설정 없이 로컬 파일 하나로 동작. 개인용·테스트용이며, 여러 사용자가 함께 쓰는 서버는 PostgreSQL이나 MariaDB를 쓰세요.
   - `mysql` / `mariadb` / `postgresql` / `cubrid` — 외부 데이터베이스 서버를 가리키도록
     `DB_HOST`/`DB_PORT`/`DB_USER`/`DB_PASSWORD`/`DB_NAME`을 설정.
 
