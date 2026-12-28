@@ -42,10 +42,11 @@ def _ddl(repo, table, dialect):
 
 @pytest.mark.parametrize("table", sorted(PATH_COLUMNS))
 def test_every_path_column_is_exact_on_mysql(repo, table):
+    # VARBINARY of the UTF-8 bytes: compared byte for byte, no collation (test_mysql_varbinary.py).
     ddl = _ddl(repo, table, mysql.dialect())
     for col in PATH_COLUMNS[table]:
         line = next(l for l in ddl.splitlines() if l.strip().startswith(col + " "))
-        assert "COLLATE utf8mb4_0900_bin" in line or "COLLATE utf8mb4_bin" in line, line
+        assert "VARBINARY(" in line and "COLLATE" not in line, line
 
 
 @pytest.mark.parametrize("table", sorted(PATH_COLUMNS))
@@ -115,15 +116,7 @@ def test_cubrid_converts_a_non_binary_path_column(repo):
     assert any('MODIFY "path" VARCHAR(500) COLLATE utf8_bin NOT NULL' in a for a in alters)
 
 
-def test_a_failed_conversion_is_logged_and_the_rest_still_run(repo, caplog):
-    from test_round20 import FakeMySQL, _all_columns
-    conn = FakeMySQL(_all_columns())
-    conn.fail_alter = {("file_metadata", "path")}
-    with caplog.at_level("INFO"):
-        state = repo._upgrade_path_collations(conn, "mysql", "utf8mb4_0900_bin")
-    assert any(r.levelname == "ERROR" and "file_metadata" in r.getMessage() for r in caplog.records)
-    assert any("vault_change_log" in a for a in _alters(conn))
-    assert state[("file_metadata", "path")][0] is False
+# (MySQL conversion failures: see test_mysql_varbinary.py.)
 
 
 # ─── no emulation left ───────────────────────────────────────────────────────────────────────

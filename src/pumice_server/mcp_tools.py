@@ -518,6 +518,9 @@ def _check_storable(repository, path: str) -> None:
     # would share a key with the one without it (see repository.pads_trailing_spaces).
     if getattr(repository, "pads_trailing_spaces", False) is True and path.endswith(" "):
         raise ToolError(f"Invalid path: '{path}' ends in a space, which this server's database can't tell apart")
+    limit = getattr(repository, "max_path_bytes", None)
+    if isinstance(limit, int) and len(path.encode("utf-8")) > limit:
+        raise ToolError(f"Invalid path: '{path}' is longer than this server's database can hold ({limit} bytes)")
 
 
 def _checked_path(path: str) -> str:
