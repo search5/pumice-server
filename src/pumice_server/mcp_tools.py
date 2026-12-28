@@ -177,9 +177,10 @@ def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, r
                                       refuse_trailing_space=refuse_trailing_space)
     except ValueError:
         raise ToolError(f"Invalid vault_id: '{vault_id}'")
-    if changing and is_server_merged_path(relative_path):
-        # Settings the server merges (bookmarks, community plugins): read freely, but changed
-        # through sync only, which keeps their merge bases.
+    if changing and is_server_merged_path(relative_path) and relative_path.startswith("."):
+        # Settings the server merges (bookmarks, community plugins, in the config folder -- a
+        # dot folder, .obsidian by default): read freely, but changed through sync only, which
+        # keeps their merge bases. research/bookmarks.json is an ordinary file.
         raise ToolError(f"'{relative_path}' is a settings file, not a note")
     # Reading: one of the owner's own vaults (its folder under vaults/<owner>/). A write may be the
     # vault's first file (a new or just-purged vault) and creates the folder -- the plain-id and
