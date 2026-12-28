@@ -2,7 +2,8 @@
 
 Path keys compare byte for byte -- in the database, on disk and in Python -- so the server never
 has to guess how a collation folds spellings together. Each path column is declared with an exact
-(binary) collation per dialect; existing databases are converted at startup. Where the exact
+(binary) collation per dialect; an existing database that doesn't match is refused at startup
+(upgrade by backup and reload, see test_schema_check.py) -- never converted. Where the exact
 collation available still ignores trailing spaces (PAD SPACE), paths ending in a space are
 refused rather than stored ambiguously.
 """
@@ -109,19 +110,6 @@ def _alters(conn):
     return [s for s, _ in conn.statements if s.lstrip().upper().startswith("ALTER TABLE")]
 
 
-def test_cubrid_converts_a_non_binary_path_column(repo):
-    conn = _RecordingConn({"SHOW FULL COLUMNS": lambda p: [("path", "VARCHAR(500)", "utf8_en_ci", "NO"), ("related_path", "VARCHAR(500)", "utf8_en_ci", "YES"), ("alias_path", "VARCHAR(500)", "utf8_en_ci", "NO")]})
-    repo._upgrade_path_collations(conn, "cubrid", "utf8_bin")
-    alters = _alters(conn)
-    assert any('MODIFY "path" VARCHAR(500) COLLATE utf8_bin NOT NULL' in a for a in alters)
-
-
-# (MySQL conversion failures: see test_mysql_varbinary.py.)
-
-
-# ─── no emulation left ───────────────────────────────────────────────────────────────────────
-
-
 def test_the_repository_has_no_collation_emulation(repo):
     for name in ("path_key", "path_keys_fold", "_path_key_from_collation", "_latest_change_id_for"):
         assert not hasattr(repo, name), name
@@ -209,7 +197,3 @@ def test_the_abstract_repository_doesnt_pad_by_default():
     assert MetadataRepository.pads_trailing_spaces is False
 
 
-def test_cubrid_leaves_an_already_binary_column_alone(repo):
-    conn = _RecordingConn({"SHOW FULL COLUMNS": lambda p: [("path", "VARCHAR(500)", "utf8_bin", "NO"), ("related_path", "VARCHAR(500)", "utf8_bin", "YES"), ("alias_path", "VARCHAR(500)", "utf8_bin", "NO")]})
-    repo._upgrade_path_collations(conn, "cubrid", "utf8_bin")
-    assert _alters(conn) == []

@@ -1,9 +1,7 @@
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-import os
 import json
 import logging
-import re
 import time
 import uuid
 from typing import Callable, Dict, Any, Optional
@@ -20,19 +18,20 @@ from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
 
 from .vault_paths import is_reserved_owner_name
 
-# The server runs as exactly one process per database (and data_dir): the startup schema upgrades
-# below need no cross-instance coordination, and nothing here guards against a second server
-# process writing the same tables.
+# The server runs as exactly one process per database (and data_dir): nothing here guards against a
+# second server process writing the same tables.
 
 
 # Key columns compare exactly -- byte for byte, as on disk and in Python -- on every database:
 # MySQL/MariaDB store them as VARBINARY holding UTF-8 (Utf8Bytes: no collation, no PAD SPACE, no
-# charset at all); PostgreSQL uses COLLATE "C", CUBRID utf8_bin, SQLite its BINARY default. An
-# existing PostgreSQL / CUBRID database is converted at startup (_upgrade_path_collations).
-# MySQL/MariaDB: utf8mb4 servers only, and fresh installs only -- before this schema the server
-# couldn't create its tables there at all (file_metadata's utf8mb4 PK was 3420 bytes, over InnoDB's
-# 3072), so there's no existing MySQL/MariaDB database to upgrade. Nothing then has to guess
-# how a collation folds two spellings together. Where the exact collation available still compares
+# charset at all); PostgreSQL uses COLLATE "C", CUBRID utf8_bin, SQLite its BINARY default. Nothing
+# then has to guess how a collation folds two spellings together.
+# Upgrading an existing database to this schema is a one-time backup and reload (data only, into a
+# database this version created) -- never an in-place conversion at startup. At startup the key
+# columns are only checked (read-only, _check_key_columns); a mismatch refuses to start
+# (SchemaUpgradeRequired), naming the columns. MySQL/MariaDB: utf8mb4 servers only, and fresh
+# installs only -- before this schema the server couldn't create its tables there at all
+# (file_metadata's utf8mb4 PK was 3420 bytes, over InnoDB's 3072), so there's nothing to upgrade. Where the exact collation available still compares
 # space-padded (CUBRID's VARCHAR: 'a.md' = 'a.md '), paths ending in a space are refused
 # (pads_trailing_spaces).
 PATH_LENGTH = 500
@@ -53,10 +52,6 @@ _VAULT_KEY_TABLES = ("file_metadata", "file_history", "vault_change_log", "publi
 # (table, column, length): every key column that must compare exactly.
 KEY_COLUMNS = tuple((t, c, PATH_LENGTH) for t, c in PATH_COLUMNS) + tuple(
     (t, c, n) for t in _VAULT_KEY_TABLES for c, n in (("owner_username", OWNER_LENGTH), ("vault_id", VAULT_ID_LENGTH)))
-# How long a startup ALTER may wait for a lock (PostgreSQL; another client holding the table) before
-# it gives up on that column; a session setting, put back afterwards.
-_LOCK_WAIT_SECONDS = 10
-_COLLATION_NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _CUBRID_EXACT_COLLATION = "utf8_bin"
 
 # MySQL/MariaDB: the byte widths of the VARBINARY key columns. Every primary key and index has to
@@ -148,6 +143,11 @@ logger = logging.getLogger(__name__)
 # (global, cross-vault) history_id with no check that it belonged to the vault the caller was
 # authorized for, so owning any one vault let you enumerate history_ids and pull file content from
 # other people's vaults. It now requires the caller's owner_username to match too.
+
+
+class SchemaUpgradeRequired(RuntimeError):
+    """The database's key columns don't match this version's schema: back up the data, create a
+    fresh database with this version and reload it (see the README, "Upgrading")."""
 
 
 class VaultAccessDenied(Exception):
@@ -246,10 +246,6 @@ class MetadataRepository(ABC):
     # The owner/vault key columns compare space-padded: a username or vault id ending in a space is
     # refused (it would share rows with the one without it).
     pads_key_spaces = False
-    # Whether every key column (path, vault_id, owner_username) compares exactly. When not (an
-    # ALTER failed, a column in another charset), Delta runs degraded: a tombstone no longer
-    # deletes by cursor alone, only by a matching base_hash/local_hash.
-    exact_paths = True
     # The longest path (in UTF-8 bytes) the path columns hold, or None for no byte limit: a longer
     # one is refused by every writer, never truncated (see service._storable_path).
     max_path_bytes: Optional[int] = None
@@ -479,16 +475,13 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # CUBRID (oracle_style_empty_string=yes) stores '' as NULL, which a NOT NULL column refuses:
         # there an empty string is written as this sentinel and read back as '' (see _enc/_dec).
         self._empty_sentinel = self._empty_sentinel_for(self._dialect_name)
-        # Until the columns themselves are checked (_run_path_collation_upgrade).
+        # From the dialect (the schema this version creates -- the startup check refuses any other).
         self.pads_trailing_spaces = self._pads_for(self._dialect_name)
         self.pads_key_spaces = self._pads_for(self._dialect_name)
-        self.exact_paths = True
         binary = self._dialect_name in Utf8Bytes.BINARY_DIALECTS
         self.max_path_bytes = PATH_BYTES if binary else None
         # SQLite doesn't enforce a VARCHAR length: no limit there. PostgreSQL / CUBRID VARCHAR(n) do.
         self.max_path_chars = None if binary or self._dialect_name == "sqlite" else PATH_LENGTH
-        # (bytes, chars) found by the startup upgrade from the actual path columns.
-        self._path_limits = (self.max_path_bytes, self.max_path_chars)
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
@@ -500,137 +493,61 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # as its CHAR does.
         return dialect_name == "cubrid"
 
-    def _run_path_collation_upgrade(self) -> None:
-        # SQLite compares exactly (BINARY) already; MySQL/MariaDB are fresh installs with VARBINARY
-        # key columns from the schema itself (see the module comment) -- nothing to convert.
-        if self._dialect_name not in ("postgresql", "cubrid"):
-            return
-        target = _CUBRID_EXACT_COLLATION if self._dialect_name == "cubrid" else None
-        try:
-            with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                states = self._upgrade_path_collations(conn, self._dialect_name, target)
-            self.exact_paths, self.pads_trailing_spaces, self.pads_key_spaces = self._verdict(states)
-            self.max_path_bytes, self.max_path_chars = self._path_limits
-        except Exception as e:  # unknown counts as not exact
-            self.exact_paths = False
-            logger.error(f"Could not check the key columns' collation ({e}); "
-                         "conditional deletes no longer trust the cursor alone")
-            return
-        if not self.exact_paths:
-            inexact = sorted(f"{t}.{c}" for (t, c), (exact, _) in states.items() if not exact)
-            logger.error(f"Key columns don't compare exactly ({', '.join(inexact)}); "
-                         "conditional deletes no longer trust the cursor alone")
+    # The upgrade procedure, named by every refusal (the README's "Upgrading" section has it in full).
+    _UPGRADE_PROCEDURE = (
+        "This version compares key columns exactly and doesn't convert an existing database in "
+        "place. Upgrade once: back up the data only (PostgreSQL: pg_dump --data-only; CUBRID: "
+        "unloaddb -d), create an empty database, start this version on it so it creates the schema, "
+        "then load the data (see the README, \"Upgrading\")."
+    )
 
-    @staticmethod
-    def _verdict(states: Dict[tuple, tuple]):
-        """(all key columns exact, any path column pads, any owner/vault key column pads) from the
-        columns' actual behavior."""
-        exact = bool(states) and all(e for e, _ in states.values())
-        path_cols = set(PATH_COLUMNS)
-        pads_paths = any(p for (t, c), (_, p) in states.items() if (t, c) in path_cols)
-        pads_keys = any(p for (t, c), (_, p) in states.items() if (t, c) not in path_cols)
-        return exact, pads_paths, pads_keys
+    def _check_key_columns(self) -> None:
+        """Read-only: refuses to start (SchemaUpgradeRequired) when any key column doesn't match
+        this version's schema -- there's no in-place conversion and no degraded mode."""
+        if self._dialect_name == "sqlite":
+            return  # BINARY comparison is SQLite's default
+        with self.engine.connect() as conn:
+            problems = self._key_column_problems(conn, self._dialect_name)
+        if problems:
+            message = (f"Key columns don't match this version's schema: {', '.join(problems)}. "
+                       + self._UPGRADE_PROCEDURE)
+            logger.error(message)
+            raise SchemaUpgradeRequired(message)
 
-    def _upgrade_path_collations(self, conn, dialect_name: str, target: Optional[str]) -> Dict[tuple, tuple]:
-        """Converts each key column of an existing PostgreSQL / CUBRID database to exact
-        comparison, one column at a time, and returns every key column's resulting behavior:
-        (table, column) -> (exact, pads). PostgreSQL: a nondeterministic collation -> "C". CUBRID:
-        -> utf8_bin (target). (MySQL/MariaDB: fresh installs only, nothing to convert.) Under a case-insensitive (or otherwise
-        folding) collation no two rows can have keys that differ only in spelling -- the database
-        treated them as one -- so moving to exact comparison can't make two rows collide on a key.
-
-        Also records the path columns' actual limits in self._path_limits: (max UTF-8 bytes, max
-        characters), each None when no column imposes one. Lock waits are bounded by a session
-        setting that is put back before the connection returns to the pool."""
+    def _key_column_problems(self, conn, dialect_name: str) -> list:
+        """Each key column that doesn't compare the way this version's schema does, as
+        "table.column (what it is)". Reads the catalog only."""
+        problems = []
         if dialect_name == "postgresql":
-            return self._upgrade_postgres(conn)
-        return self._upgrade_cubrid(conn, target)
-
-    def _alter(self, conn, table: str, column: str, ddl: str) -> bool:
-        started = time.monotonic()
-        logger.info(f"Converting {table}.{column} to the exact key collation")
-        try:
-            conn.execute(text(ddl))
-        except Exception as e:  # the other columns still go; startup goes on
-            logger.error(f"Could not convert {table}.{column} to the exact key collation: {e}")
-            return False
-        logger.info(f"Converted {table}.{column} in {time.monotonic() - started:.1f}s")
-        return True
-
-    def _upgrade_postgres(self, conn) -> Dict[tuple, tuple]:
-        states: Dict[tuple, tuple] = {}
-        self._path_limits = (None, PATH_LENGTH)  # VARCHAR(500): characters
-        # Nondeterministic collations (and pg_collation.collisdeterministic) came with PostgreSQL 12:
-        # before it every collation compares exactly.
-        version = conn.execute(text("SHOW server_version_num")).first()
-        if version is not None and int(version[0]) < 120000:
+            # Before PostgreSQL 12 every collation is deterministic (and collisdeterministic doesn't
+            # exist). A deterministic collation compares exactly: equal means byte-equal.
+            version = conn.execute(text("SHOW server_version_num")).first()
+            if version is not None and int(version[0]) < 120000:
+                return problems
             for table, column, _ in KEY_COLUMNS:
-                states[(table, column)] = (True, False)
-            return states
-        conn.execute(text(f"SET lock_timeout = '{_LOCK_WAIT_SECONDS}s'"))
-        try:
-            for table, column, length in KEY_COLUMNS:
-                # A deterministic collation (every built-in or libc one) already compares exactly:
-                # equal means byte-equal. Only a nondeterministic ICU collation folds. PostgreSQL
-                # never compares VARCHAR space-padded.
                 row = conn.execute(text(
-                    "SELECT co.collisdeterministic FROM pg_attribute a "
+                    "SELECT co.collname, co.collisdeterministic FROM pg_attribute a "
                     "JOIN pg_collation co ON co.oid = a.attcollation "
                     "WHERE a.attrelid = to_regclass(:t) AND a.attname = :c"
                 ), {"t": table, "c": column}).first()
-                if row is None:
-                    continue
-                exact = bool(row[0])
-                if not exact:
-                    exact = self._alter(conn, table, column,
-                                        f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE VARCHAR({length}) COLLATE "C"')
-                states[(table, column)] = (exact, False)
-        finally:
-            # A session setting: the pooled connection would keep it for every later statement.
-            conn.execute(text("RESET lock_timeout"))
-        return states
-
-    def _upgrade_cubrid(self, conn, target: Optional[str]) -> Dict[tuple, tuple]:
-        # No lock-wait bound here: CUBRID sets lock_timeout with SET SYSTEM PARAMETERS, which can't
-        # be read back to restore it (its scope and unit differ between versions) -- startup changes
-        # no server parameter. One server process: nothing of ours holds these tables meanwhile.
-        states: Dict[tuple, tuple] = {}
-        self._path_limits = (None, PATH_LENGTH)  # VARCHAR(500): characters
-
-        def read(table):
-            rows = conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall()
-            return {r[0]: (r[2], r[3]) for r in rows}  # Field, Type, Collation, Null, ...
-
-        for table, column, length in KEY_COLUMNS:
-            info = read(table).get(column)
-            if info is None:
-                continue
-            current = self._cubrid_behavior(conn, info[0])
-            if not current[0] and target:
-                null = "" if info[1] == "YES" else " NOT NULL"
-                if self._alter(conn, table, column,
-                               f'ALTER TABLE "{table}" MODIFY "{column}" VARCHAR({length}) COLLATE {target}{null}'):
-                    current = self._cubrid_behavior(conn, target)
-            states[(table, column)] = current
-        return states
-
-    @staticmethod
-    def _cubrid_behavior(conn, collation: Optional[str]) -> tuple:
-        """(exact, pads) under a CUBRID collation, asked of the database where it answers; else by
-        the collation family (*_bin is exact and, for VARCHAR, compares space-padded)."""
-        if collation and _COLLATION_NAME.match(collation):
-            try:
-                row = conn.execute(text(
-                    f"SELECT CASE WHEN 'A' = 'a' COLLATE {collation} THEN 1 ELSE 0 END AS ci, "
-                    f"CASE WHEN 'a' = 'a ' COLLATE {collation} THEN 1 ELSE 0 END AS pad, "
-                    f"CASE WHEN 'e' = '\u00e9' COLLATE {collation} THEN 1 ELSE 0 END AS ai FROM db_root"
-                )).first()
-                if row is not None:
-                    return (not row[0] and not row[2]), bool(row[1])
-            except Exception:
-                pass
-        exact = bool(collation) and collation.endswith("_bin")
-        return exact, True
+                if row is not None and row[0] != "C" and not row[1]:
+                    problems.append(f"{table}.{column} (collation {row[0]})")
+        elif dialect_name == "cubrid":
+            for table in dict.fromkeys(t for t, _, _ in KEY_COLUMNS):
+                wanted = {c for t, c, _ in KEY_COLUMNS if t == table}
+                for row in conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall():
+                    if row[0] in wanted and row[2] != _CUBRID_EXACT_COLLATION:  # Field, Type, Collation
+                        problems.append(f"{table}.{row[0]} (collation {row[2]})")
+        elif dialect_name in Utf8Bytes.BINARY_DIALECTS:
+            key = {(t, c) for t, c, _ in KEY_COLUMNS}
+            rows = conn.execute(text(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = DATABASE()"
+            )).fetchall()
+            for table, column, data_type in rows:
+                if (table, column) in key and str(data_type).lower() != "varbinary":
+                    problems.append(f"{table}.{column} (type {str(data_type).lower()})")
+        return sorted(problems)
 
     def _path_type(self, length: int = PATH_LENGTH):
         return self._key_type(length)
@@ -949,11 +866,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
         self._migrate_to_owner_scoped_schema()
         self._migrate_plugin_enablement_to_vault_scoped_schema()
-        # Last: the migrations above read and rewrite rows of the old schema with plain string
-        # keys, before those columns change collation (PostgreSQL / CUBRID); create_all() doesn't
-        # change an existing table, so an older database's key columns get their exact comparison
-        # here.
-        self._run_path_collation_upgrade()
+        # create_all() doesn't change an existing table: an older database whose key columns don't
+        # compare exactly is refused here (upgrade by backup and reload), never converted.
+        self._check_key_columns()
         # create_all() doesn't add an index to a table that already exists.
         try:
             # On a fresh install create_all() above already built it (an empty table). On an

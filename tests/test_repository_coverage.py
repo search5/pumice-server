@@ -265,6 +265,10 @@ def test_file_metadata_recreate_failure_is_recovered_by_restoring_the_pre_migrat
         return real_insert(table)
 
     monkeypatch.setattr("pumice_server.repository.insert", boom)
+    # The restored table is this hand-made pre-migration one: on MySQL/MariaDB its VARCHAR key
+    # columns rightly fail the startup schema check. This step is about the recovery, so the check
+    # is off for it only (monkeypatch.undo() below puts it back for the retry).
+    monkeypatch.setattr(SqlAlchemyMetadataRepository, "_check_key_columns", lambda self: None)
 
     r.init_db()  # must not raise -- the failure is caught, logged, and recovered from
 
@@ -303,6 +307,9 @@ def test_plugin_enablement_recreate_failure_is_recovered_by_restoring_the_pre_mi
         raise RuntimeError("simulated create failure")
 
     monkeypatch.setattr(r._plugin_enablement, "create", boom)
+    # As above: the restored pre-migration table fails the schema check on MySQL/MariaDB; off for
+    # this step only.
+    monkeypatch.setattr(SqlAlchemyMetadataRepository, "_check_key_columns", lambda self: None)
 
     r.init_db()  # must not raise -- recovered, not left missing
 

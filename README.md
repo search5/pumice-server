@@ -78,6 +78,26 @@ See `.env.example` for the full list. The important ones:
   - `mysql` / `mariadb` / `postgresql` / `cubrid` — point `DB_HOST`/`DB_PORT`/`DB_USER`/
     `DB_PASSWORD`/`DB_NAME` at an external database server.
 
+## Upgrading
+
+Key columns (paths, vault ids, owners) now compare exactly -- byte for byte -- on every database
+(PostgreSQL `COLLATE "C"`, CUBRID `utf8_bin`, MySQL/MariaDB `VARBINARY`, SQLite's default). The
+server never converts an existing database in place: at startup it only checks the key columns and,
+if one doesn't match, refuses to start and names the columns. Upgrading to this schema is a
+one-time backup and reload of the data:
+
+- **PostgreSQL** -- `pg_dump --data-only` the old database; start this version on an empty
+  database so it creates the schema (then stop it); load the dump (`psql -d <new> -f dump.sql`).
+  A database whose key columns use the default (deterministic) collation already compares exactly
+  and starts as is; only a nondeterministic (e.g. case-insensitive ICU) collation needs this.
+- **MySQL / MariaDB** -- utf8mb4 servers only, new installs only. Older versions couldn't create
+  their tables on a utf8mb4 server at all (the primary key was over InnoDB's 3072 bytes), so there
+  is nothing to upgrade.
+- **CUBRID** -- unload the data only (`cubrid unloaddb -d`); start this version on an empty
+  database so it creates the schema; load the data (`cubrid loaddb -d`).
+
+Future schema changes are planned as versioned Alembic migrations.
+
 ## Accounts and authentication
 
 There's no self-service sign-up. New accounts are created by an admin, either via the admin

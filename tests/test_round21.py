@@ -46,20 +46,6 @@ def test_storable_checks_a_character_limit_too():
     assert _storable_path(r, "\ud55c" * 534) is False   # 1602 bytes
 
 
-def test_the_repository_applies_the_limits_found_by_the_upgrade(repo, monkeypatch):  # noqa: F811
-    repo._dialect_name = "postgresql"
-
-    def upgrade(conn, dialect, target):
-        repo._path_limits = (None, 500)
-        return {}
-
-    monkeypatch.setattr(repo, "_upgrade_path_collations", upgrade)
-    repo._run_path_collation_upgrade()
-    assert (repo.max_path_bytes, repo.max_path_chars) == (None, 500)
-
-
-# ─── 5. login stores the canonical username ────────────────────────────────────────────────────
-
 def test_login_issues_the_token_for_the_stored_username_not_the_typed_one(monkeypatch):
     from pumice_server import web
     issued = []
@@ -131,13 +117,6 @@ def test_delta_reports_client_paths_inside_a_server_temp_dir(tmp_path, repo):  #
 
 
 # ─── CUBRID: no server-wide parameter changed ──────────────────────────────────────────────────
-
-def test_the_cubrid_upgrade_changes_no_system_parameter(repo):  # noqa: F811
-    from test_path_collation import _RecordingConn
-    conn = _RecordingConn({"SHOW FULL COLUMNS": lambda p: [("path", "VARCHAR(500)", "utf8_bin", "NO")]})
-    repo._upgrade_path_collations(conn, "cubrid", "utf8_bin")
-    assert not any("SYSTEM PARAMETERS" in s for s, _ in conn.statements)
-
 
 def test_mcp_refuses_a_path_longer_than_the_varchar_column_holds():
     from pumice_server.mcp_tools import write_note
