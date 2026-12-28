@@ -151,3 +151,27 @@ def test_downloads_never_stream_the_servers_temp_files(tmp_path):
     asyncio.run(servicer.DownloadFiles(wire_types.DownloadBatchRequest(
         vault_id="vault1", paths=["sub/.pumice-tmp-ab/upload-1", "a.md"]), context))
     assert paths_with_eof(context) == {"a.md"}
+
+
+
+# Round 37 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_marker_named_user_file_outside_a_temp_folder_still_downloads(tmp_path):
+    make_vault(tmp_path, files={"notes/.pumice-owned": b"user file"})
+    servicer = SyncServiceServicer(data_dir=str(tmp_path), repository=FakeRepository())
+    context = FakeContext()
+    asyncio.run(servicer.DownloadFiles(wire_types.DownloadBatchRequest(
+        vault_id="vault1", paths=["notes/.pumice-owned"]), context))
+    assert paths_with_eof(context) == {"notes/.pumice-owned"}
+
+
+def test_a_skipped_path_now_a_symlink_to_a_folder_is_tombstoned(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    meta = {"path": ".trash/old.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "vault1", ".trash/old.md", meta)
+    (note.parent / ".trash").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    os.symlink(tmp_path / "elsewhere", note.parent / ".trash" / "old.md")
+    servicer._scan_and_merge(str(note.parent), "alice", "vault1")
+    assert r.load_one("alice", "vault1", ".trash/old.md")["is_deleted"] is True
