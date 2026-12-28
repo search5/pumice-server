@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import time
+from . import vault_slots
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote
 
@@ -105,6 +106,8 @@ def _file_meta_from_dict(d: dict) -> "wire_types.FileMeta":
         size_bytes=d.get("sizeBytes", 0),
         content_hash=d.get("contentHash", ""),
         is_deleted=d.get("isDeleted", False),
+        base_hash=d.get("baseHash", "") or "",
+        local_hash=d.get("localHash", "") or "",
     )
 
 
@@ -118,15 +121,35 @@ def _file_meta_to_dict(m: "wire_types.FileMeta") -> dict:
     }
 
 
+def _int_or_none(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _synced_change_id(payload: dict):
+    # Absent: an older client (unconditional deletes, as before). Present but not a non-negative
+    # integer: treated as 0 ("never fully synced") -- conservative, never the legacy behaviour.
+    if "syncedChangeId" not in payload or payload["syncedChangeId"] is None:
+        return None
+    value = payload["syncedChangeId"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 async def _handle_delta(session: "SyncWsSession", payload: dict):
     request = wire_types.DeltaRequest(
         vault_id=payload.get("vaultId", ""),
         local_files=[_file_meta_from_dict(f) for f in payload.get("localFiles", [])],
+        synced_change_id=_synced_change_id(payload),
+        synced_change_stamp=_int_or_none(payload.get("syncedChangeStamp")),
     )
     response = await session.servicer.Delta(request, WsServicerContext(session))
     return "delta_res", {
         "needUpload": list(response.need_upload),
         "needDownload": [_file_meta_to_dict(m) for m in response.need_download],
+        "conflicts": list(response.conflicts),
+        "latestChangeId": response.latest_change_id,
+        "latestChangeStamp": response.latest_change_stamp,
     }
 
 
@@ -399,6 +422,11 @@ class SyncWsSession:
             # init_ok -- rejected before any dedup lookup or disk work, same as the now-removed
             # UploadFiles did, so a client never wastes a round trip sending bytes the server was
             # always going to refuse.
+            # Only into the vault this session was authorized for at init: the owner resolved
+            # there is that vault's, and nothing re-checks access for another id.
+            if vault_id != self.vault_id:
+                self._send({"op": "push_ack", "payload": {"ok": False, "needData": False, "error": "Push for another vault than this session's"}})
+                return
             if size_bytes > self.servicer.max_file_size_bytes:
                 self._send({"op": "push_ack", "payload": {"ok": False, "needData": False, "error": "File too large"}})
                 return
@@ -407,18 +435,20 @@ class SyncWsSession:
             dedup_source = None if base_hash else await asyncio.to_thread(
                 self.repository.find_live_file_by_content_hash, self.owner_username, vault_id, content_hash
             )
-            if dedup_source is not None and dedup_source["path"] != rel_path:
-                await asyncio.to_thread(
-                    self.servicer.finalize_deduped_file, self.owner_username, vault_id, rel_path,
-                    dedup_source, modified_at_ms, self.device_name, self.user_name,
-                )
+            # The source can change before it's linked (re-checked under its lock): then the bytes
+            # are asked for after all.
+            deduped = dedup_source is not None and dedup_source["path"] != rel_path and await vault_slots.run_for_vault(
+                self.owner_username, vault_id, self.servicer.finalize_deduped_file, self.owner_username, vault_id, rel_path,
+                dedup_source, modified_at_ms, self.device_name, self.user_name,
+            )
+            if deduped:
                 self._send({"op": "push_ack", "payload": {"ok": True, "needData": False, "error": ""}})
             else:
                 self._send({"op": "push_res", "payload": {"needData": True}})
                 self._push_data_future = asyncio.get_event_loop().create_future()
                 data = await self._push_data_future
-                ok, err = await asyncio.to_thread(
-                    self.servicer.finalize_pushed_file, self.owner_username, vault_id, rel_path,
+                ok, err = await vault_slots.run_for_vault(
+                    self.owner_username, vault_id, self.servicer.finalize_pushed_file, self.owner_username, vault_id, rel_path,
                     data, size_bytes, modified_at_ms, content_hash, self.device_name, self.user_name, base_hash,
                 )
                 self._send({"op": "push_ack", "payload": {"ok": ok, "needData": True, "error": err}})

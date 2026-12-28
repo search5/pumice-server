@@ -21,6 +21,7 @@ asyncioreactor.install()
 from twisted.internet import reactor
 
 from pumice_server.service import SyncServiceServicer
+from pumice_server.temp_gc import periodic_sweep
 from pumice_server.root_resource import RootResource
 from pumice_server.mcp_resource import McpResource
 from pumice_server.ws_sync_resource import make_ws_sync_resource
@@ -33,27 +34,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("pumice_server.main")
 
 from twisted.internet import task
-
-def clean_temp_files(data_dir: str, max_age_seconds=3600):
-    tmp_dir = os.path.join(data_dir, "tmp")
-    if not os.path.exists(tmp_dir):
-        return
-    
-    now = time.time()
-    count = 0
-    for root, dirs, files in os.walk(tmp_dir):
-        for file in files:
-            file_path = os.path.join(root, file)
-            try:
-                stat = os.stat(file_path)
-                age = now - stat.st_mtime
-                if age > max_age_seconds:
-                    os.remove(file_path)
-                    count += 1
-            except Exception:
-                pass
-    if count > 0:
-        logger.info(f"Garbage Collector: Cleaned up {count} expired temporary files.")
 
 def build_connection_url(db_type: str, data_dir: str) -> str:
     host = os.getenv("DB_HOST", "127.0.0.1")
@@ -190,7 +170,7 @@ def main():
     reactor.callWhenRunning(startup)
 
     # Run the temp-file garbage collector (every 10 minutes)
-    gc_task = task.LoopingCall(clean_temp_files, args.data_dir)
+    gc_task = task.LoopingCall(periodic_sweep(args.data_dir))
     gc_task.start(600, now=False)
 
     logger.info("Starting Twisted reactor...")

@@ -10,9 +10,11 @@ from typing import Callable, Dict, Any, Optional
 from sqlalchemy import (
     create_engine, MetaData, Table, Column, Index, inspect,
     BigInteger, Integer, String, Boolean, Text,
-    select, insert, update, delete, func, true, false,
+    select, insert, update, delete, func, true, false, text,
 )
 from sqlalchemy.pool import StaticPool
+
+from .vault_paths import is_reserved_owner_name
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +97,35 @@ class MetadataRepository(ABC):
         (see #14_옵시디언싱크_정렬_구현계획.md, pumice repo). Nothing calls this with
         since_change_id=0 in practice (that case skips catch-up entirely client-side), but it's
         valid and just returns every recorded change for the vault."""
+        pass
+
+    @abstractmethod
+    def get_change_stamp(self, owner_username: str, vault_id: str, change_id: int) -> Optional[int]:
+        """The recorded_at_ms of one change row of this vault, or None if there's no such row --
+        identifies a change id beyond its number (a restored DB reissues numbers)."""
+        pass
+
+    @abstractmethod
+    def count_changes_in_range(self, owner_username: str, vault_id: str, after_change_id: int, upto_change_id: int) -> int:
+        """How many change rows this vault has with after < change_id <= upto."""
+        pass
+
+    @abstractmethod
+    def get_paths_latest_change_ids(self, owner_username: str, vault_id: str, paths: list) -> Dict[str, int]:
+        """The highest change_id recorded for each of several paths, in one query; paths with no
+        change are absent -- Delta's conditional delete compares them with the client's
+        synced_change_id."""
+        pass
+
+    # A row marking where a vault's journal starts: not a change to any file. "/" -- never a
+    # vault-relative path (absolute), and not "" (CUBRID with Oracle-style empty strings stores ''
+    # as NULL; a PAD SPACE collation equals '' to '   ').
+    JOURNAL_BASELINE_PATH = "/"
+
+    @abstractmethod
+    def record_journal_baseline(self, owner_username: str, vault_id: str) -> None:
+        """For a vault with no journal row yet: a row whose id a fully synced device can name as
+        its cursor. Never returned by get_changes_since."""
         pass
 
     @abstractmethod
@@ -303,9 +334,78 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 pool_pre_ping=True,
             )
 
+        self._dialect_name = self.engine.dialect.name
+        # CUBRID (oracle_style_empty_string=yes) stores '' as NULL, which a NOT NULL column refuses:
+        # there an empty string is written as this sentinel and read back as '' (see _enc/_dec).
+        self._empty_sentinel = self._empty_sentinel_for(self._dialect_name)
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
+
+    @staticmethod
+    def _empty_sentinel_for(dialect_name: str) -> Optional[str]:
+        # Never a content hash (hex) nor a path the server writes.
+        return "-" if dialect_name == "cubrid" else None
+
+    @property
+    def path_keys_fold(self) -> bool:
+        """Whether this database compares path keys case- and trailing-space-insensitively (the
+        default collations of MySQL/MariaDB): two disk spellings can be one metadata key."""
+        return self._dialect_name in ("mysql", "mariadb")
+
+    def _enc(self, value):
+        return self._empty_sentinel if (self._empty_sentinel is not None and value == "") else value
+
+    def _dec(self, value):
+        return "" if (self._empty_sentinel is not None and value == self._empty_sentinel) else value
+
+    _HISTORY_TEXT_COLUMNS = ("content_hash", "backup_file_path", "device_name", "user_name")
+
+    def _dec_history(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        for col in self._HISTORY_TEXT_COLUMNS:
+            if col in row:
+                row[col] = self._dec(row[col])
+        return row
+
+    def _meta_record(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "owner_username": owner_username,
+            "vault_id": vault_id,
+            "path": path,
+            "modified_at_ms": meta["modified_at_ms"],
+            "size_bytes": meta["size_bytes"],
+            "content_hash": self._enc(meta["content_hash"]),
+            "is_deleted": bool(meta["is_deleted"]),
+        }
+
+    def _history_record(self, owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
+                        backup_file_path, device_name, user_name, deleted, related_path) -> Dict[str, Any]:
+        return dict(
+            owner_username=owner_username,
+            vault_id=vault_id,
+            path=path,
+            modified_at_ms=modified_at_ms,
+            size_bytes=size_bytes,
+            content_hash=self._enc(content_hash),
+            backup_file_path=self._enc(backup_file_path),
+            device_name=self._enc(device_name),
+            user_name=self._enc(user_name),
+            deleted=deleted,
+            related_path=related_path,
+        )
+
+    def _change_record(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any],
+                       recorded_at_ms: Optional[int] = None) -> Dict[str, Any]:
+        return dict(
+            owner_username=owner_username,
+            vault_id=vault_id,
+            path=path,
+            content_hash=self._enc(meta["content_hash"]),
+            size_bytes=meta["size_bytes"],
+            modified_at_ms=meta["modified_at_ms"],
+            is_deleted=bool(meta["is_deleted"]),
+            recorded_at_ms=recorded_at_ms if recorded_at_ms is not None else int(time.time() * 1000),
+        )
 
     def _define_tables(self):
         self._file_metadata = Table("file_metadata", self._meta,
@@ -356,6 +456,10 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         )
         Index("idx_change_log_owner_vault_change_id", self._vault_change_log.c.owner_username,
               self._vault_change_log.c.vault_id, self._vault_change_log.c.change_id)
+        # Delta's conditional delete looks up a path's latest change_id.
+        self._idx_change_log_path = Index("idx_change_log_owner_vault_path", self._vault_change_log.c.owner_username,
+                                          self._vault_change_log.c.vault_id, self._vault_change_log.c.path,
+                                          self._vault_change_log.c.change_id)
 
         self._published_files = Table("published_files", self._meta,
             Column("owner_username", String(100), primary_key=True),
@@ -513,6 +617,18 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # to happen first to guarantee file_history and the other untouched tables exist, and the
         # migration step below handles file_metadata/published_files on its own.
         self._meta.create_all(self.engine)
+        # create_all() doesn't add an index to a table that already exists.
+        try:
+            # On a fresh install create_all() above already built it (an empty table). On an
+            # upgrade the table can be big: on Postgres it's built CONCURRENTLY (writes go on
+            # meanwhile), which can't run inside a transaction block.
+            if self._dialect_name == "postgresql":
+                with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                    self._upgrade_change_log_path_index_pg(conn)
+            else:
+                self._ensure_change_log_path_index()
+        except Exception as e:  # startup goes on (it's a lookup speed-up), but visibly
+            logger.error(f"Could not create idx_change_log_owner_vault_path: {e}")
 
         # Safely backfill new columns (deleted, related_path) onto a pre-existing file_history table.
         # The column type name isn't hardcoded — it's obtained from SQLAlchemy's type compiler per
@@ -697,6 +813,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     def _row_to_meta(self, row) -> Dict[str, Any]:
         m = dict(row._mapping)
         m["is_deleted"] = bool(m["is_deleted"])
+        m["content_hash"] = self._dec(m["content_hash"])
         return m
 
     def load_all(self, owner_username: str, vault_id: str) -> Dict[str, Dict[str, Any]]:
@@ -722,60 +839,30 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     def save_all(self, owner_username: str, vault_id: str, files_meta: Dict[str, Dict[str, Any]]) -> None:
         with self.engine.begin() as conn:
-            for path, meta in files_meta.items():
-                self._upsert(conn, self._file_metadata, {
-                    "owner_username": owner_username,
-                    "vault_id": vault_id,
-                    "path": path,
-                    "modified_at_ms": meta["modified_at_ms"],
-                    "size_bytes": meta["size_bytes"],
-                    "content_hash": meta["content_hash"],
-                    "is_deleted": bool(meta["is_deleted"]),
-                }, ["owner_username", "vault_id", "path"])
+            self._save_all(conn, owner_username, vault_id, files_meta)
+
+    def _save_all(self, conn, owner_username: str, vault_id: str, files_meta: Dict[str, Dict[str, Any]]) -> None:
+        for path, meta in files_meta.items():
+            self._upsert(conn, self._file_metadata, self._meta_record(owner_username, vault_id, path, meta),
+                         ["owner_username", "vault_id", "path"])
 
     def save_one(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
         with self.engine.begin() as conn:
-            self._upsert(conn, self._file_metadata, {
-                "owner_username": owner_username,
-                "vault_id": vault_id,
-                "path": path,
-                "modified_at_ms": meta["modified_at_ms"],
-                "size_bytes": meta["size_bytes"],
-                "content_hash": meta["content_hash"],
-                "is_deleted": bool(meta["is_deleted"]),
-            }, ["owner_username", "vault_id", "path"])
+            self._upsert(conn, self._file_metadata, self._meta_record(owner_username, vault_id, path, meta),
+                         ["owner_username", "vault_id", "path"])
 
     def add_history(self, owner_username: str, vault_id: str, path: str, modified_at_ms: int,
                     size_bytes: int, content_hash: str, backup_file_path: str,
                     device_name: str, user_name: str,
                     deleted: bool = False, related_path: Optional[str] = None) -> None:
         with self.engine.begin() as conn:
-            conn.execute(insert(self._file_history).values(
-                owner_username=owner_username,
-                vault_id=vault_id,
-                path=path,
-                modified_at_ms=modified_at_ms,
-                size_bytes=size_bytes,
-                content_hash=content_hash,
-                backup_file_path=backup_file_path,
-                device_name=device_name,
-                user_name=user_name,
-                deleted=deleted,
-                related_path=related_path,
-            ))
+            conn.execute(insert(self._file_history).values(**self._history_record(
+                owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
+                backup_file_path, device_name, user_name, deleted, related_path)))
 
     def record_change(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
         with self.engine.begin() as conn:
-            conn.execute(insert(self._vault_change_log).values(
-                owner_username=owner_username,
-                vault_id=vault_id,
-                path=path,
-                content_hash=meta["content_hash"],
-                size_bytes=meta["size_bytes"],
-                modified_at_ms=meta["modified_at_ms"],
-                is_deleted=bool(meta["is_deleted"]),
-                recorded_at_ms=int(time.time() * 1000),
-            ))
+            conn.execute(insert(self._vault_change_log).values(**self._change_record(owner_username, vault_id, path, meta)))
 
     def get_changes_since(self, owner_username: str, vault_id: str, since_change_id: int) -> list:
         with self.engine.connect() as conn:
@@ -784,6 +871,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                     self._vault_change_log.c.owner_username == owner_username,
                     self._vault_change_log.c.vault_id == vault_id,
                     self._vault_change_log.c.change_id > since_change_id,
+                    self._vault_change_log.c.path != self.JOURNAL_BASELINE_PATH,
                 ).order_by(self._vault_change_log.c.change_id)
             ).fetchall()
             # Folds to each path's LATEST row -- rows are read in ascending change_id order, so
@@ -794,10 +882,95 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                     "path": r.path,
                     "modified_at_ms": r.modified_at_ms,
                     "size_bytes": r.size_bytes,
-                    "content_hash": r.content_hash,
+                    "content_hash": self._dec(r.content_hash),
                     "is_deleted": bool(r.is_deleted),
                 }
             return list(folded.values())
+
+    def get_change_stamp(self, owner_username: str, vault_id: str, change_id: int) -> Optional[int]:
+        with self.engine.connect() as conn:
+            result = conn.execute(
+                select(self._vault_change_log.c.recorded_at_ms).where(
+                    self._vault_change_log.c.owner_username == owner_username,
+                    self._vault_change_log.c.vault_id == vault_id,
+                    self._vault_change_log.c.change_id == change_id,
+                )
+            ).scalar()
+            return int(result) if result is not None else None
+
+    def count_changes_in_range(self, owner_username: str, vault_id: str, after_change_id: int, upto_change_id: int) -> int:
+        with self.engine.connect() as conn:
+            result = conn.execute(
+                select(func.count()).select_from(self._vault_change_log).where(
+                    self._vault_change_log.c.owner_username == owner_username,
+                    self._vault_change_log.c.vault_id == vault_id,
+                    self._vault_change_log.c.change_id > after_change_id,
+                    self._vault_change_log.c.change_id <= upto_change_id,
+                )
+            ).scalar()
+            return int(result or 0)
+
+    def get_paths_latest_change_ids(self, owner_username: str, vault_id: str, paths: list) -> Dict[str, int]:
+        # Keyed by the spelling asked for. One grouped query (chunked) for all of them; a path it
+        # doesn't hand back under that exact spelling is then looked up on its own with the
+        # database's own equality ("max change_id WHERE path = :p") -- where the collation folds
+        # spellings together (case, accents, trailing spaces: MySQL/MariaDB defaults), or where
+        # the grouped rows came back spelled differently. That takes in every equal spelling:
+        # only ever more conservative, and nothing depends on which spelling a GROUP BY picks.
+        if not paths:
+            return {}
+        wanted = list(dict.fromkeys(paths))
+        out: Dict[str, int] = {}
+        with self.engine.connect() as conn:
+            unmatched = []
+            foreign = False
+            for i in range(0, len(wanted), 500):
+                chunk = wanted[i:i + 500]
+                rows = self._grouped_latest_rows(conn, owner_username, vault_id, chunk)
+                requested = set(chunk)
+                foreign = foreign or any(p not in requested for p in rows)
+                for p in chunk:
+                    if p in rows:
+                        out[p] = rows[p]
+                    else:
+                        unmatched.append(p)
+            if unmatched and (foreign or self.path_keys_fold):
+                for p in unmatched:
+                    change_id = self._latest_change_id_for(conn, owner_username, vault_id, p)
+                    if change_id is not None:
+                        out[p] = change_id
+        return out
+
+    def _grouped_latest_rows(self, conn, owner_username: str, vault_id: str, paths: list) -> Dict[str, int]:
+        rows = conn.execute(
+            select(self._vault_change_log.c.path, func.max(self._vault_change_log.c.change_id)).where(
+                self._vault_change_log.c.owner_username == owner_username,
+                self._vault_change_log.c.vault_id == vault_id,
+                self._vault_change_log.c.path.in_(paths),
+            ).group_by(self._vault_change_log.c.path)
+        ).fetchall()
+        return {path: int(change_id) for path, change_id in rows}
+
+    def _latest_change_id_for(self, conn, owner_username: str, vault_id: str, path: str) -> Optional[int]:
+        change_id = conn.execute(
+            select(func.max(self._vault_change_log.c.change_id)).where(
+                self._vault_change_log.c.owner_username == owner_username,
+                self._vault_change_log.c.vault_id == vault_id,
+                self._vault_change_log.c.path == path,
+            )
+        ).scalar()
+        return int(change_id) if change_id is not None else None
+
+    # A row marking where a vault's journal starts (see record_journal_baseline): not a change to
+    # any file, never sent to a client catching up. See MetadataRepository for why "/".
+    JOURNAL_BASELINE_PATH = MetadataRepository.JOURNAL_BASELINE_PATH
+
+    def record_journal_baseline(self, owner_username: str, vault_id: str) -> None:
+        """For a vault with no journal row yet (one from before the journal): a row whose id a
+        fully synced device can name as its cursor."""
+        self.record_change(owner_username, vault_id, self.JOURNAL_BASELINE_PATH, {
+            "content_hash": "", "size_bytes": 0, "modified_at_ms": int(time.time() * 1000), "is_deleted": False,
+        })
 
     def get_latest_change_id(self, owner_username: str, vault_id: str) -> int:
         with self.engine.connect() as conn:
@@ -828,26 +1001,96 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         with self.engine.begin() as conn:
             yield _SqlAlchemyBatch(self, conn)
 
+    def _ensure_change_log_path_index(self) -> None:
+        # Not checkfirst: that needs the dialect's has_index/get_indexes, which a third-party
+        # dialect may lack. CUBRID asks its own catalog first; otherwise created, and an "already
+        # exists" error taken as done.
+        if self._dialect_name == "cubrid" and self._cubrid_index_exists():
+            return
+        try:
+            self._idx_change_log_path.create(self.engine)
+        except Exception as e:
+            if self._change_log_path_index_exists(e):
+                return
+            raise
+
+    def _change_log_path_index_exists(self, error: Exception) -> bool:
+        msg = str(error).lower()
+        # PostgreSQL/SQLite "already exists", CUBRID "... already exist ...", MySQL "Duplicate key
+        # name", others "duplicate index".
+        if "already exist" in msg or "duplicate key name" in msg or "duplicate index" in msg:
+            return True
+        try:
+            return any(ix.get("name") == "idx_change_log_owner_vault_path"
+                       for ix in inspect(self.engine).get_indexes("vault_change_log"))
+        except Exception:
+            return False
+
+    def _cubrid_index_exists(self) -> bool:
+        with self.engine.connect() as conn:
+            count = conn.execute(text(
+                "SELECT COUNT(*) FROM db_index "
+                "WHERE class_name = 'vault_change_log' AND index_name = 'idx_change_log_owner_vault_path'"
+            )).scalar()
+        return bool(count)
+
+    @staticmethod
+    def _upgrade_change_log_path_index_pg(conn) -> None:
+        # A CONCURRENTLY build that failed part way leaves an INVALID index under the name, which
+        # IF NOT EXISTS would then skip for good: dropped and rebuilt.
+        # to_regclass resolves the name through search_path: this schema's index, not another's.
+        row = conn.execute(text(
+            "SELECT i.indisvalid FROM pg_index i "
+            "WHERE i.indexrelid = to_regclass('idx_change_log_owner_vault_path')"
+        )).first()
+        # CONCURRENTLY waits for every transaction that can see the table: a long one (an idle
+        # connection of an old instance mid rolling deploy) mustn't hang the startup.
+        conn.execute(text("SET lock_timeout = '10s'"))
+        try:
+            if row is not None and not row[0]:
+                conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS idx_change_log_owner_vault_path"))
+            conn.execute(text(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_change_log_owner_vault_path "
+                "ON vault_change_log (owner_username, vault_id, path, change_id)"
+            ))
+        finally:
+            # A session setting: the pooled connection would keep it for every later statement.
+            conn.execute(text("RESET lock_timeout"))
+
     def migrate_history_on_rename(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
         with self.engine.begin() as conn:
-            conn.execute(
-                update(self._file_history)
-                .where(
-                    self._file_history.c.owner_username == owner_username,
-                    self._file_history.c.vault_id == vault_id,
-                    self._file_history.c.path == old_path
-                )
-                .values(path=new_path)
+            self._migrate_history_on_rename(conn, owner_username, vault_id, old_path, new_path)
+
+    def _migrate_history_on_rename(self, conn, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
+        # A tombstone row at new_path (the file there was deleted earlier) would clash with
+        # the relabeled row's key; the moved file replaces it.
+        conn.execute(
+            delete(self._file_metadata)
+            .where(
+                self._file_metadata.c.owner_username == owner_username,
+                self._file_metadata.c.vault_id == vault_id,
+                self._file_metadata.c.path == new_path,
+                self._file_metadata.c.is_deleted == True,  # noqa: E712
             )
-            conn.execute(
-                update(self._file_metadata)
-                .where(
-                    self._file_metadata.c.owner_username == owner_username,
-                    self._file_metadata.c.vault_id == vault_id,
-                    self._file_metadata.c.path == old_path
-                )
-                .values(path=new_path)
+        )
+        conn.execute(
+            update(self._file_history)
+            .where(
+                self._file_history.c.owner_username == owner_username,
+                self._file_history.c.vault_id == vault_id,
+                self._file_history.c.path == old_path
             )
+            .values(path=new_path)
+        )
+        conn.execute(
+            update(self._file_metadata)
+            .where(
+                self._file_metadata.c.owner_username == owner_username,
+                self._file_metadata.c.vault_id == vault_id,
+                self._file_metadata.c.path == old_path
+            )
+            .values(path=new_path)
+        )
 
     def get_history(self, owner_username: str, vault_id: str, path: str) -> list:
         with self.engine.connect() as conn:
@@ -860,7 +1103,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 )
                 .order_by(self._file_history.c.history_id.desc())
             ).fetchall()
-            return [dict(r._mapping) for r in rows]
+            return [self._dec_history(dict(r._mapping)) for r in rows]
 
     def get_history_by_id(self, owner_username: str, history_id: int) -> Optional[dict]:
         with self.engine.connect() as conn:
@@ -870,7 +1113,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                     self._file_history.c.owner_username == owner_username,
                 )
             ).fetchone()
-            return dict(row._mapping) if row else None
+            return self._dec_history(dict(row._mapping)) if row else None
 
     def add_published_file(self, owner_username: str, vault_id: str, path: str, content_hash: str,
                             permalink: Optional[str] = None, updated_at_ms: Optional[int] = None,
@@ -1055,6 +1298,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ]
 
     def create_user(self, username: str, password_hash: str, name: Optional[str] = None, email: Optional[str] = None, is_admin: bool = False) -> bool:
+        # The shared temp folder's name under vaults/ (see vault_paths): never an owner's folder.
+        if is_reserved_owner_name(username):
+            return False
         with self.engine.begin() as conn:
             existing = conn.execute(
                 select(self._users).where(self._users.c.username == username)
@@ -1209,7 +1455,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         compared against no longer exist at all."""
         with self.engine.begin() as conn:
             backup_paths = [
-                r.backup_file_path for r in conn.execute(
+                self._dec(r.backup_file_path) for r in conn.execute(
                     select(self._file_history.c.backup_file_path).where(
                         self._file_history.c.owner_username == owner_username,
                         self._file_history.c.vault_id == vault_id,
@@ -1226,16 +1472,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ).fetchall()
             now_ms = int(time.time() * 1000)
             for row in live_paths:
-                conn.execute(insert(self._vault_change_log).values(
-                    owner_username=owner_username,
-                    vault_id=vault_id,
-                    path=row.path,
-                    content_hash="",
-                    size_bytes=0,
-                    modified_at_ms=now_ms,
-                    is_deleted=True,
-                    recorded_at_ms=now_ms,
-                ))
+                conn.execute(insert(self._vault_change_log).values(**self._change_record(
+                    owner_username, vault_id, row.path,
+                    {"content_hash": "", "size_bytes": 0, "modified_at_ms": now_ms, "is_deleted": True}, now_ms)))
 
             conn.execute(delete(self._file_history).where(
                 self._file_history.c.owner_username == owner_username,
@@ -1414,51 +1653,45 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
 
 class _SqlAlchemyBatch:
-    """Groups save_one/add_history calls onto one already-open connection/transaction
-    so the caller pays for a single commit (fsync) instead of one per call."""
+    """Groups save_one/save_all/add_history/record_change (and a rename's relabel) onto one
+    already-open connection/transaction: a single commit, and -- what file metadata and its
+    journal row need -- all or nothing."""
 
     def __init__(self, repo: "SqlAlchemyMetadataRepository", conn):
         self._repo = repo
         self._conn = conn
 
+    def save_all(self, owner_username: str, vault_id: str, files_meta: Dict[str, Dict[str, Any]]) -> None:
+        self._repo._save_all(self._conn, owner_username, vault_id, files_meta)
+
+    def migrate_history_on_rename(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
+        self._repo._migrate_history_on_rename(self._conn, owner_username, vault_id, old_path, new_path)
+
+    def load_one(self, owner_username: str, vault_id: str, path: str) -> Optional[Dict[str, Any]]:
+        # Read on the batch's own connection: sees its uncommitted writes.
+        row = self._conn.execute(
+            select(self._repo._file_metadata).where(
+                self._repo._file_metadata.c.owner_username == owner_username,
+                self._repo._file_metadata.c.vault_id == vault_id,
+                self._repo._file_metadata.c.path == path,
+            )
+        ).fetchone()
+        return self._repo._row_to_meta(row) if row else None
+
     def save_one(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
-        self._repo._upsert(self._conn, self._repo._file_metadata, {
-            "owner_username": owner_username,
-            "vault_id": vault_id,
-            "path": path,
-            "modified_at_ms": meta["modified_at_ms"],
-            "size_bytes": meta["size_bytes"],
-            "content_hash": meta["content_hash"],
-            "is_deleted": bool(meta["is_deleted"]),
-        }, ["owner_username", "vault_id", "path"])
+        self._repo._upsert(self._conn, self._repo._file_metadata,
+                           self._repo._meta_record(owner_username, vault_id, path, meta),
+                           ["owner_username", "vault_id", "path"])
 
     def add_history(self, owner_username: str, vault_id: str, path: str, modified_at_ms: int,
                     size_bytes: int, content_hash: str, backup_file_path: str,
                     device_name: str, user_name: str,
                     deleted: bool = False, related_path: Optional[str] = None) -> None:
-        self._conn.execute(insert(self._repo._file_history).values(
-            owner_username=owner_username,
-            vault_id=vault_id,
-            path=path,
-            modified_at_ms=modified_at_ms,
-            size_bytes=size_bytes,
-            content_hash=content_hash,
-            backup_file_path=backup_file_path,
-            device_name=device_name,
-            user_name=user_name,
-            deleted=deleted,
-            related_path=related_path,
-        ))
+        self._conn.execute(insert(self._repo._file_history).values(**self._repo._history_record(
+            owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
+            backup_file_path, device_name, user_name, deleted, related_path)))
 
     def record_change(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
         self._conn.execute(insert(self._repo._vault_change_log).values(
-            owner_username=owner_username,
-            vault_id=vault_id,
-            path=path,
-            content_hash=meta["content_hash"],
-            size_bytes=meta["size_bytes"],
-            modified_at_ms=meta["modified_at_ms"],
-            is_deleted=bool(meta["is_deleted"]),
-            recorded_at_ms=int(time.time() * 1000),
-        ))
+            **self._repo._change_record(owner_username, vault_id, path, meta)))
 

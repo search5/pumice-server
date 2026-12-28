@@ -6,6 +6,8 @@ separately/manually, same split established elsewhere in this codebase (e.g. his
 service.py).
 """
 
+from contextlib import contextmanager
+
 import base64
 
 import pytest
@@ -57,6 +59,11 @@ class FakeRepository:
 
     def record_change(self, owner_username, vault_id, path, meta):
         self.record_change_calls.append((owner_username, vault_id, path, dict(meta)))
+
+    @contextmanager
+    def batch(self):
+        # Same calls on the same in-memory state (the real batch adds one shared transaction).
+        yield self
 
     def add_history(self, **kwargs):
         self.add_history_calls.append(kwargs)
@@ -456,6 +463,7 @@ def test_search_notes_skips_files_that_fail_to_read():
 
 def test_resolve_vault_file_path_returns_path_inside_vault_dir(tmp_path):
     data_dir = str(tmp_path)
+    (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)  # one of the owner's vaults
     resolved = resolve_vault_file_path(data_dir, "alice", "vault1", "notes/a.md")
     assert resolved == str(tmp_path / "vaults" / "alice" / "vault1" / "notes" / "a.md")
 
@@ -1043,7 +1051,9 @@ def test_rename_note_migrates_metadata_to_new_path():
 
     rename_note(repo, "alice", "vault1", "a.md", "b.md", move_file=FakeMover())
 
-    assert repo.load_one("alice", "vault1", "a.md") is None
+    # A tombstone at the old path (not no row): a device still holding a.md must delete it, not
+    # upload it back.
+    assert repo.load_one("alice", "vault1", "a.md")["is_deleted"] is True
     new_meta = repo.load_one("alice", "vault1", "b.md")
     assert new_meta["content_hash"] == "h1"
     assert new_meta["size_bytes"] == 10

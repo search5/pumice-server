@@ -1,16 +1,17 @@
 import asyncio
 import os
+import posixpath
+import re
 import shutil
 import time
 import hashlib
 import logging
 import secrets
 import threading
-from contextlib import nullcontext
 from typing import Dict, Optional
 from urllib.parse import unquote
 
-from . import wire_types
+from . import path_locks, wire_types
 from .change_notifier import diff_changed_files
 from .config_merge import is_server_merged_path, merge_config_bytes
 from .history_policy import is_history_excluded_path
@@ -39,6 +40,54 @@ def _backup_file(src_path: str, dst_path: str) -> None:
 
 MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
+
+
+from .vault_paths import TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
+from . import vault_slots  # noqa: E402
+
+TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
+
+
+def _to_vault_key(os_rel_path: str) -> str:
+    # The OS separator to "/" -- and nothing else: on POSIX a backslash is part of a name.
+    return os_rel_path.replace(os.sep, "/") if os.sep != "/" else os_rel_path
+
+
+def _sweep_temp_dir(path: str) -> None:
+    # A fallback temp folder inside the vault (see vault_paths): leftovers of a crashed write are
+    # removed (anything being written is far younger), and the folder itself once only its old
+    # marker is left.
+    now = time.time()
+    try:
+        names = os.listdir(path)
+        for name in names:
+            if name == TEMP_DIR_MARKER:
+                continue
+            f = os.path.join(path, name)
+            try:
+                if os.path.isfile(f) and now - os.stat(f).st_mtime > TEMP_MAX_AGE_SECONDS:
+                    os.remove(f)
+            except OSError:
+                pass
+        marker = os.path.join(path, TEMP_DIR_MARKER)
+        if os.listdir(path) == [TEMP_DIR_MARKER] and now - os.stat(marker).st_mtime > TEMP_MAX_AGE_SECONDS:
+            os.remove(marker)
+            os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _stored_fields(meta: Optional[dict]):
+    if meta is None:
+        return None
+    return (meta["modified_at_ms"], meta["size_bytes"], meta["content_hash"], bool(meta["is_deleted"]))
+
+
+def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
+    # The five FileMeta fields -- load_all() returns whole DB rows.
+    if meta is None:
+        return None
+    return {k: meta[k] for k in ("path", "modified_at_ms", "size_bytes", "content_hash", "is_deleted")}
 
 
 class SyncServiceServicer:
@@ -96,6 +145,9 @@ class SyncServiceServicer:
         return owner_hint if owner_hint else device["username"]
 
     def _get_vault_path(self, owner_username: str, vault_id: str) -> str:
+        # The shared temp dir's name, directly under vaults/, is never an owner's folder.
+        if is_reserved_owner_name(owner_username):
+            raise ValueError("Invalid owner")
         owner_dir = os.path.join(self.vaults_dir, owner_username)
         vault_path = os.path.abspath(os.path.join(owner_dir, vault_id))
         # Security check: make sure vault_path is actually a subfolder of owner_dir
@@ -103,87 +155,228 @@ class SyncServiceServicer:
             raise ValueError("Invalid vault ID")
         return vault_path
 
-    def _scan_and_merge(self, vault_path: str, owner_username: str, vault_id: str) -> dict:
-        metadata_files = self.repository.load_all(owner_username, vault_id)
+    def _scan_and_merge(self, vault_path: str, owner_username: str, vault_id: str, recorded: Optional[list] = None,
+                        cursor: Optional[dict] = None) -> dict:
+        return self._scan_save(vault_path, owner_username, vault_id, self._scan_walk(vault_path, owner_username, vault_id),
+                               recorded, cursor)
+
+    def _scan_walk(self, vault_path: str, owner_username: str, vault_id: str):
+        # The lock-free part (see _scan_save): Delta runs it outside the vault's thread slots.
+        snapshot = self.repository.load_all(owner_username, vault_id)
+        first_scan: list = []
+        current_files = self._walk_vault(vault_path, owner_username, vault_id, snapshot, first_scan)
+        return snapshot, current_files, first_scan
+
+    def _scan_save(self, vault_path: str, owner_username: str, vault_id: str, walk, recorded: Optional[list] = None,
+                   cursor: Optional[dict] = None) -> dict:
+        # The walk (and its hashing) runs without the vault's write lock -- it can take long, and
+        # every upload of the vault would wait. The save then runs under it, against the metadata
+        # re-read there: a path some writer (upload, delete, restore, MCP) changed since the walk
+        # began keeps that writer's version, never the walk's stale view of it. cursor, if given,
+        # gets this vault's latest change id right before and after the save (both under the lock).
+        snapshot, current_files, first_scan = walk
+        # Found by the walk but new since its snapshot: still there? Checked here, before the lock
+        # (a first scan can mean every file). A file an outside process removes after this is
+        # like any outside edit: the next scan sees it.
+        for path in [p for p in current_files if p not in snapshot]:
+            if not os.path.exists(os.path.join(vault_path, path)):
+                del current_files[path]
+        with path_locks.vault_lock(owner_username, vault_id):
+            metadata_files = self.repository.load_all(owner_username, vault_id)
+            for path in set(snapshot) | set(metadata_files):
+                if _meta_fields(snapshot.get(path)) == _meta_fields(metadata_files.get(path)):
+                    continue
+                fresh = metadata_files.get(path)
+                if fresh is None or fresh.get("is_deleted"):
+                    current_files.pop(path, None)  # the tombstone (or nothing) below stands
+                else:
+                    current_files[path] = _meta_fields(fresh)
+            # A purge since the walk removed the whole vault (and its rows): nothing the walk found
+            # is there any more. (A writer's delete shows in the metadata above.)
+            if not os.path.isdir(vault_path):
+                for path in [p for p in current_files if p not in metadata_files]:
+                    del current_files[path]
+            for entry in [e for e in first_scan if e[0] not in current_files]:
+                try:
+                    os.remove(entry[4])  # its backup, made by the walk
+                except OSError:
+                    pass
+            first_scan[:] = [entry for entry in first_scan if entry[0] in current_files]
+            self._record_first_scan_history(owner_username, vault_id, metadata_files, first_scan)
+            if cursor is not None:
+                cursor["before"] = self.repository.get_latest_change_id(owner_username, vault_id)
+                if cursor["before"] == 0:
+                    # A vault from before the journal: a baseline row, so a device that fully
+                    # syncs now has a cursor to name (0 means "saw nothing").
+                    self.repository.record_journal_baseline(owner_username, vault_id)
+                    cursor["before"] = self.repository.get_latest_change_id(owner_username, vault_id)
+            merged = self._merge_and_save(owner_username, vault_id, metadata_files, current_files, recorded)
+            if cursor is not None:
+                cursor["after"] = self.repository.get_latest_change_id(owner_username, vault_id)
+            return merged
+
+    def _walk_vault(self, vault_path: str, owner_username: str, vault_id: str, metadata_files: dict,
+                    first_scan: list) -> dict:
         current_files = {}
 
         if os.path.exists(vault_path):
-            # All add_history calls from this scan share one commit instead of one fsync per
-            # newly-discovered file (this matters most on the very first scan of a vault).
-            with self.repository.batch() as batch:
-                for root, dirs, files in os.walk(vault_path):
-                    # Filter out excluded folders
-                    rel_root = os.path.relpath(root, vault_path)
-                    if rel_root == ".":
-                        rel_root = ""
+            # New files' backups are copied here (outside the lock); their history rows are
+            # written in the locked save, in one commit. A folder that can't be listed is noted:
+            # what's known under it isn't gone, only unreadable right now.
+            unlisted: list = []
+            # Where the database holds path keys case- and trailing-space-insensitively (MySQL/
+            # MariaDB default collations), two disk spellings of one key are one metadata row: the
+            # recorded spelling is kept (else the first one seen), the other skipped -- no hash, no
+            # backup, no history or journal row for it, scan after scan.
+            fold = (lambda p: p.casefold().rstrip(" ")) if getattr(self.repository, "path_keys_fold", False) else None
+            recorded_by_key = {fold(p): p for p in metadata_files} if fold else {}
+            seen_by_key: dict = {}
+            for root, dirs, files in os.walk(vault_path, onerror=lambda err: unlisted.append(err.filename)):
+                # Re-checked on entering: a fallback temp dir can have been unmarked (and empty)
+                # when its parent was listed, and marked + written to since.
+                if root != vault_path and is_server_temp_dir(root):
+                    dirs[:] = []
+                    continue
+                # Filter out excluded folders
+                rel_root = os.path.relpath(root, vault_path)
+                if rel_root == ".":
+                    rel_root = ""
 
-                    for d in list(dirs):
-                        d_rel = os.path.normpath(os.path.join(rel_root, d)).replace("\\", "/")
-                        if (d_rel == ".trash" or
-                            d_rel == ".obsidian/cache" or
-                            d_rel == ".obsidian/plugins/pumice" or
-                            d == ".git"):
-                            dirs.remove(d)
+                for d in list(dirs):
+                    d_rel = _to_vault_key(os.path.normpath(os.path.join(rel_root, d)))
+                    if is_server_temp_dir(os.path.join(root, d)):
+                        # A temp dir the server made (at any depth, see vault_paths): skipped, and
+                        # swept of old leftovers.
+                        _sweep_temp_dir(os.path.join(root, d))
+                        dirs.remove(d)
+                        continue
+                    if (d_rel == ".trash" or
+                        d_rel == ".obsidian/cache" or
+                        d_rel == ".obsidian/plugins/pumice" or
+                        d == ".git"):
+                        dirs.remove(d)
 
-                    for file in files:
-                        file_rel = os.path.normpath(os.path.join(rel_root, file)).replace("\\", "/")
+                for file in files:
+                    file_rel = _to_vault_key(os.path.normpath(os.path.join(rel_root, file)))
+                    if file == TEMP_DIR_MARKER:
+                        continue  # never a vault file (see vault_paths)
 
-                        # Filter out excluded files
-                        if (file_rel == ".obsidian/workspace" or
-                            file_rel == ".obsidian/workspace.json" or
-                            file_rel == ".obsidian/workspace-mobile.json" or
-                            file.startswith("._")):
+                    # Filter out excluded files
+                    if (file_rel == ".obsidian/workspace" or
+                        file_rel == ".obsidian/workspace.json" or
+                        file_rel == ".obsidian/workspace-mobile.json" or
+                        file.startswith("._")):
+                        continue
+
+                    full_path = os.path.join(root, file)
+                    if fold:
+                        key = fold(file_rel)
+                        recorded = recorded_by_key.get(key)
+                        if recorded is not None and recorded != file_rel and os.path.exists(os.path.join(vault_path, recorded)):
+                            keep = recorded
+                        else:
+                            keep = seen_by_key.setdefault(key, file_rel)
+                        if keep != file_rel:
+                            logger.warning(f"Skipping {file_rel}: the database holds it as the same path as {keep} "
+                                           f"(a case/space-insensitive collation)")
                             continue
+                    try:
+                        stat = os.stat(full_path)
+                        mtime_ms = int(stat.st_mtime * 1000)
+                        size = stat.st_size
 
-                        full_path = os.path.join(root, file)
-                        try:
-                            stat = os.stat(full_path)
-                            mtime_ms = int(stat.st_mtime * 1000)
-                            size = stat.st_size
+                        existing = metadata_files.get(file_rel)
+                        if (existing and
+                            not existing.get("is_deleted") and
+                            existing.get("modified_at_ms") == mtime_ms and
+                            existing.get("size_bytes") == size):
+                            content_hash = existing["content_hash"]
+                        else:
+                            content_hash = calculate_sha256(full_path)
 
-                            existing = metadata_files.get(file_rel)
-                            if (existing and
-                                not existing.get("is_deleted") and
-                                existing.get("modified_at_ms") == mtime_ms and
-                                existing.get("size_bytes") == size):
-                                content_hash = existing["content_hash"]
-                            else:
-                                content_hash = calculate_sha256(full_path)
+                        current_files[file_rel] = {
+                            "path": file_rel,
+                            "modified_at_ms": mtime_ms,
+                            "size_bytes": size,
+                            "content_hash": content_hash,
+                            "is_deleted": False
+                        }
 
-                            current_files[file_rel] = {
-                                "path": file_rel,
-                                "modified_at_ms": mtime_ms,
-                                "size_bytes": size,
-                                "content_hash": content_hash,
-                                "is_deleted": False
-                            }
+                        if not existing and not is_history_excluded_path(file_rel):
+                            try:
+                                timestamp = int(time.time() * 1000)
+                                backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
+                                os.makedirs(backup_dir, exist_ok=True)
+                                backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
 
-                            if not existing and not is_history_excluded_path(file_rel):
-                                try:
-                                    timestamp = int(time.time() * 1000)
-                                    backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                                    os.makedirs(backup_dir, exist_ok=True)
-                                    backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
+                                _backup_file(full_path, backup_file_path)
 
-                                    _backup_file(full_path, backup_file_path)
+                                # Recorded in the locked save (see _scan_and_merge), only if no
+                                # writer recorded the path meanwhile.
+                                first_scan.append((file_rel, mtime_ms, size, content_hash, backup_file_path))
+                            except Exception as backup_err:
+                                logger.error(f"First Scan: Failed to create backup version for {file_rel}: {backup_err}")
+                    except Exception as e:
+                        # Not readable right now (permissions, a lock, a network blip): it isn't
+                        # gone, so it keeps what was known -- never a tombstone for every device.
+                        logger.warning(f"Error scanning file {full_path}: {e}")
+                        known = metadata_files.get(file_rel)
+                        if known is not None:
+                            current_files[file_rel] = _meta_fields(known)
+            for folder in unlisted:
+                if not folder:
+                    continue
+                rel = _to_vault_key(os.path.relpath(folder, vault_path))
+                logger.warning(f"Could not list {folder} during the scan; keeping what's known under it")
+                prefix = "" if rel == "." else rel + "/"
+                for path, known in metadata_files.items():
+                    if path.startswith(prefix) and path not in current_files:
+                        current_files[path] = _meta_fields(known)
+        return current_files
 
-                                    batch.add_history(
-                                        owner_username=owner_username,
-                                        vault_id=vault_id,
-                                        path=file_rel,
-                                        modified_at_ms=mtime_ms,
-                                        size_bytes=size,
-                                        content_hash=content_hash,
-                                        backup_file_path=backup_file_path,
-                                        device_name="Server Scan",
-                                        user_name="System"
-                                    )
-                                    logger.info(f"First Scan: Backup version created for {file_rel} -> {backup_file_path}")
-                                except Exception as backup_err:
-                                    logger.error(f"First Scan: Failed to create backup version for {file_rel}: {backup_err}")
-                        except Exception as e:
-                            logger.warning(f"Error scanning file {full_path}: {e}")
+    @staticmethod
+    def _discard_first_scan(walk) -> None:
+        # The walk's first-scan backups that no save consumed (the save failed, or the Delta was
+        # cancelled waiting for it): removed, not left in history/ without a row.
+        if walk is None:
+            return
+        first_scan = walk[2]
+        for entry in first_scan:
+            try:
+                os.remove(entry[4])
+            except OSError:
+                pass
+        first_scan.clear()
 
+    def _record_first_scan_history(self, owner_username: str, vault_id: str, metadata_files: dict,
+                                   first_scan: list) -> None:
+        if not first_scan:
+            return
+        with self.repository.batch() as batch:
+            for file_rel, mtime_ms, size, content_hash, backup_file_path in first_scan:
+                if file_rel in metadata_files:
+                    # Recorded by a writer (or another scan) since the walk: it has its version.
+                    try:
+                        os.remove(backup_file_path)
+                    except OSError:
+                        pass
+                    continue
+                batch.add_history(
+                    owner_username=owner_username,
+                    vault_id=vault_id,
+                    path=file_rel,
+                    modified_at_ms=mtime_ms,
+                    size_bytes=size,
+                    content_hash=content_hash,
+                    backup_file_path=backup_file_path,
+                    device_name="Server Scan",
+                    user_name="System"
+                )
+                logger.info(f"First Scan: Backup version created for {file_rel} -> {backup_file_path}")
+        first_scan.clear()  # consumed: recorded, or its backup removed
+
+    def _merge_and_save(self, owner_username: str, vault_id: str, metadata_files: dict, current_files: dict,
+                        recorded: Optional[list]) -> dict:
         # Merge (preserving tombstones)
         merged_files = {}
         for path, meta in current_files.items():
@@ -217,8 +410,7 @@ class SyncServiceServicer:
                         "is_deleted": old_meta["is_deleted"],
                     }
 
-        # Persist the metadata updates
-        self.repository.save_all(owner_username, vault_id, merged_files)
+        changed = diff_changed_files(metadata_files, merged_files)
         # Delta calls this on every sync/poll cycle regardless of whether anything actually
         # changed, so both the journal write and the live notify below must be gated on an
         # actual diff -- an unconditional notify would make a client's own no-op poll
@@ -229,34 +421,131 @@ class SyncServiceServicer:
         # diff_changed_files. record_change() always runs (even with no change_notifier
         # configured) since the journal is read by init's catch-up regardless of live-push
         # wiring; notify_change() stays conditional.
-        for changed_path, changed_meta in diff_changed_files(metadata_files, merged_files).items():
-            self.repository.record_change(owner_username, vault_id, changed_path, changed_meta)
+        # The metadata and its journal rows in one transaction (all or nothing: a change saved
+        # without its journal row would look unchanged to the cursor check forever), and one commit
+        # -- this runs under the vault lock, which every writer waits on.
+        # Only the rows that differ from what's stored (any field: an mtime-only change too) --
+        # rewriting every file of the vault on each no-op poll would hold the lock for nothing.
+        stale = {path: meta for path, meta in merged_files.items()
+                 if _stored_fields(metadata_files.get(path)) != _stored_fields(meta)}
+        with self.repository.batch() as batch:
+            if stale:
+                batch.save_all(owner_username, vault_id, stale)
+            for changed_path, changed_meta in changed.items():
+                batch.record_change(owner_username, vault_id, changed_path, changed_meta)
+        for changed_path, changed_meta in changed.items():
+            if recorded is not None:
+                recorded.append(changed_path)
             if self.change_notifier is not None:
                 self.change_notifier.notify_change(owner_username, vault_id, changed_meta)
         return merged_files
 
+    def _history_hashes(self, owner_username: str, vault_id: str, paths: list) -> dict:
+        # Per path, the content hashes of its (non-deletion) versions in this vault's history.
+        out = {}
+        for p in paths:
+            out[p] = {h["content_hash"] for h in self.repository.get_history(owner_username, vault_id, p)
+                      if not h.get("deleted") and h.get("content_hash")}
+        return out
+
+    def _current_metas(self, owner_username: str, vault_id: str, paths: list) -> dict:
+        # One read for all of them, in one thread hop. No lock: each row is read whole, and a
+        # writer saves its row only once its file is in place.
+        return {p: self.repository.load_one(owner_username, vault_id, p) for p in paths}
+
+    def _scan_with_cursor(self, vault_path: str, owner_username: str, vault_id: str, walk=None):
+        scan_recorded: list = []
+        cursor: dict = {}
+        if walk is None:
+            walk = self._scan_walk(vault_path, owner_username, vault_id)
+        server_files = self._scan_save(vault_path, owner_username, vault_id, walk, scan_recorded, cursor)
+        before_scan, after_scan = cursor["before"], cursor["after"]
+        latest = before_scan
+        if after_scan > before_scan and self.repository.count_changes_in_range(
+                owner_username, vault_id, before_scan, after_scan) == len(scan_recorded):
+            latest = after_scan
+        return server_files, before_scan, after_scan, latest
+
     def _delete_on_server(self, vault_path: str, owner_username: str, vault_id: str, path: str,
                            old_meta: Optional[dict], c_time: int, s_time: int,
-                           device_name: str, user_name: str) -> dict:
+                           device_name: str, user_name: str, expected_hash: Optional[str] = None) -> dict:
+        # Under the path's lock, shared with uploads (finalize_pushed_file/finalize_deduped_file):
+        # the re-check, the remove and the tombstone happen without an upload in between.
+        with self._merge_lock(owner_username, vault_id, path):
+            return self._delete_on_server_locked(vault_path, owner_username, vault_id, path, old_meta, c_time, s_time,
+                                                 device_name, user_name, expected_hash)
+
+    def _delete_on_server_locked(self, vault_path: str, owner_username: str, vault_id: str, path: str,
+                                 old_meta: Optional[dict], c_time: int, s_time: int,
+                                 device_name: str, user_name: str, expected_hash: Optional[str]) -> dict:
         file_path = os.path.join(vault_path, path)
-        if os.path.exists(file_path):
+        # A conditional delete: only the version that was checked. Anything written since (another
+        # device's upload) is left alone -- the refusal carries that version's metadata so the
+        # caller can send the client what's actually there.
+        if expected_hash is not None and os.path.exists(file_path):
             try:
-                # Back up the last physical version right before deleting it. Kept as its own
-                # try/except so a backup failure (disk full, permissions, ...) never blocks the
-                # tombstone below from being recorded.
+                # Not re-hashed when the file is exactly as last recorded (size and mtime) with that
+                # hash -- this runs under the path lock, and a big file would hold the vault up.
+                recorded = self.repository.load_one(owner_username, vault_id, path)
+                st = os.stat(file_path)
+                if (recorded and not recorded.get("is_deleted") and recorded.get("content_hash") == expected_hash
+                        and recorded.get("size_bytes") == st.st_size
+                        and abs((recorded.get("modified_at_ms") or 0) - int(st.st_mtime * 1000)) <= 1):  # float utime: ±1 ms
+                    current_hash = expected_hash
+                else:
+                    current_hash = calculate_sha256(file_path)
+            except OSError as e:
+                # Can't verify it -> not deleted (reported to the client as a conflict, so its copy
+                # comes back rather than the delete being silently lost).
+                logger.warning(f"Conditional delete of {path}: could not re-read the file to verify it ({e}); not deleted")
+                return {"refused": True, "current": old_meta}
+            if current_hash != expected_hash:
                 try:
                     stat = os.stat(file_path)
-                    old_mtime = old_meta.get("modified_at_ms") if old_meta else int(stat.st_mtime * 1000)
-                    old_size = old_meta.get("size_bytes") if old_meta else stat.st_size
-                    old_hash = old_meta.get("content_hash") if old_meta else calculate_sha256(file_path)
+                except OSError:
+                    # Gone or unreadable right after the re-check (an outside process): not this
+                    # version, so still not deleted -- the client gets what the scan saw.
+                    return {"refused": True, "current": old_meta}
+                return {"refused": True, "current": {
+                    "path": path, "modified_at_ms": int(stat.st_mtime * 1000), "size_bytes": stat.st_size,
+                    "content_hash": current_hash, "is_deleted": False,
+                }}
+        if os.path.exists(file_path):
+            # Back up the last physical version right before deleting it. Kept as its own
+            # try/except so a backup failure (disk full, permissions, ...) never blocks the delete.
+            # Its history rows are only written once the file is actually gone: a refused delete
+            # leaves the history as it was.
+            backup = None
+            try:
+                stat = os.stat(file_path)
+                old_mtime = old_meta.get("modified_at_ms") if old_meta else int(stat.st_mtime * 1000)
+                old_size = old_meta.get("size_bytes") if old_meta else stat.st_size
+                old_hash = old_meta.get("content_hash") if old_meta else calculate_sha256(file_path)
+                timestamp = int(time.time() * 1000)
+                backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
+                os.makedirs(backup_dir, exist_ok=True)
+                backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
+                _backup_file(file_path, backup_file_path)
+                backup = (old_mtime, old_size, old_hash, timestamp, backup_file_path)
+            except Exception as backup_err:
+                logger.error(f"Failed to create backup before deletion: {backup_err}")
 
-                    timestamp = int(time.time() * 1000)
-                    backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                    os.makedirs(backup_dir, exist_ok=True)
-                    backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
+            try:
+                os.remove(file_path)
+            except Exception as e:
+                # Still on disk: no tombstone -- metadata saying "deleted" over a file that's there
+                # would just be undone by the next scan. Refused, so the client gets it back.
+                logger.error(f"Failed to delete file {file_path} on delta: {e}")
+                if backup is not None:
+                    try:
+                        os.remove(backup[4])
+                    except OSError:
+                        pass
+                return {"refused": True, "current": old_meta}
 
-                    _backup_file(file_path, backup_file_path)
-
+            if backup is not None:
+                old_mtime, old_size, old_hash, timestamp, backup_file_path = backup
+                try:
                     # Both history rows (the last version + the deletion marker) share one commit.
                     with self.repository.batch() as batch:
                         batch.add_history(
@@ -271,7 +560,6 @@ class SyncServiceServicer:
                             user_name=user_name
                         )
                         logger.info(f"Backup version created before deletion for {path} -> {backup_file_path}")
-
                         # Record the deletion itself as its own marker in history (same role as
                         # core Sync's "file deleted" entry)
                         batch.add_history(
@@ -286,12 +574,8 @@ class SyncServiceServicer:
                             user_name=user_name,
                             deleted=True,
                         )
-                except Exception as backup_err:
-                    logger.error(f"Failed to create backup before deletion: {backup_err}")
-
-                os.remove(file_path)
-            except Exception as e:
-                logger.error(f"Failed to delete file {file_path} on delta: {e}")
+                except Exception as history_err:
+                    logger.error(f"Failed to record the deletion of {path} in history: {history_err}")
 
         # Record the server metadata as deleted too
         meta = {
@@ -301,8 +585,10 @@ class SyncServiceServicer:
             "content_hash": "",
             "is_deleted": True
         }
-        self.repository.save_one(owner_username, vault_id, path, meta)
-        self.repository.record_change(owner_username, vault_id, path, meta)
+        # The tombstone and its journal row together (see _merge_and_save).
+        with self.repository.batch() as batch:
+            batch.save_one(owner_username, vault_id, path, meta)
+            batch.record_change(owner_username, vault_id, path, meta)
         return meta
 
     async def Delta(self, request, context):
@@ -316,7 +602,35 @@ class SyncServiceServicer:
 
         # 1. Scan and merge the server's current metadata (offloaded to a worker thread —
         # this walks + hashes the whole vault and must not block the shared event loop)
-        server_files = await asyncio.to_thread(self._scan_and_merge, vault_path, owner_username, request.vault_id)
+        # The client's next synced_change_id once it has applied this sync: it must not cover a
+        # change this response may not show. The scan runs under the vault's write lock, so no
+        # other write of this vault is in flight (committed or not) while it does: this vault's
+        # rows recorded meanwhile are the scan's own, which are in this response. Their count is
+        # checked anyway; if it's off, the id from before the scan (erring low only makes a later
+        # delete more conservative).
+        # The walk (long: reads and hashes) outside the vault's thread slots; only the locked save in one.
+        walk = await asyncio.to_thread(self._scan_walk, vault_path, owner_username, request.vault_id)
+        save_started = []
+
+        def save_with_cursor():
+            # Its first-scan backups are consumed by the save, or removed here if it fails.
+            save_started.append(True)
+            try:
+                return self._scan_with_cursor(vault_path, owner_username, request.vault_id, walk)
+            finally:
+                self._discard_first_scan(walk)
+
+        try:
+            server_files, before_scan, after_scan, latest_change_id = await vault_slots.run_for_vault(
+                owner_username, request.vault_id, save_with_cursor)
+        finally:
+            # Never started (cancelled, or failed, waiting for its slot): nobody else will clean up.
+            if not save_started:
+                self._discard_first_scan(walk)
+        latest_change_stamp = (
+            await asyncio.to_thread(self.repository.get_change_stamp, owner_username, request.vault_id, latest_change_id)
+            if latest_change_id else None
+        )
 
         # 2. Parse the client's metadata
         client_files = {}
@@ -326,11 +640,35 @@ class SyncServiceServicer:
                 "modified_at_ms": f.modified_at_ms,
                 "size_bytes": f.size_bytes,
                 "content_hash": f.content_hash,
-                "is_deleted": f.is_deleted
+                "is_deleted": f.is_deleted,
+                "base_hash": getattr(f, "base_hash", "") or "",
+                "local_hash": getattr(f, "local_hash", "") or "",
             }
+        synced_change_id = getattr(request, "synced_change_id", None)
+        if synced_change_id:
+            # Trusted only if this server's row for that id is the one the client was given: beyond
+            # anything recorded, or a different row (a DB restored from a backup reissues ids;
+            # another server has its own) -> as if the client had never fully synced.
+            stamp = getattr(request, "synced_change_stamp", None)
+            actual = (
+                await asyncio.to_thread(self.repository.get_change_stamp, owner_username, request.vault_id, synced_change_id)
+                if synced_change_id <= after_scan and stamp is not None else None
+            )
+            if actual is None or actual != stamp:
+                synced_change_id = 0
+        # One lookup for every tombstoned path the cursor may have to judge.
+        path_change_ids = {}
+        if synced_change_id:
+            candidates = [p for p, m in client_files.items() if m["is_deleted"] and p in server_files and not server_files[p]["is_deleted"]]
+            if candidates:
+                path_change_ids = await asyncio.to_thread(
+                    self.repository.get_paths_latest_change_ids, owner_username, request.vault_id, candidates
+                )
 
         need_upload = []
         need_download = []
+        conflicts = []
+        denied: list = []  # tombstones refused by the checks below
 
         # Compare every file
         all_paths = set(client_files.keys()) | set(server_files.keys())
@@ -366,16 +704,46 @@ class SyncServiceServicer:
 
                 # 1. Handle the deleted (tombstone) comparison first, above all else
                 if c_del and not s_del:
-                    # Deleted on the client -> delete the server-side file immediately and update
-                    # the tombstone. Offloaded to a worker thread (file I/O + DB writes) so this
-                    # doesn't block other clients' RPCs while it runs.
+                    # Deleted on the client -> delete the server-side file, but only if it's the
+                    # version the client had: its base_hash is the current hash, or this path
+                    # hasn't changed since the client's last full sync (synced_change_id). Anything
+                    # else is a version the client never saw (another device's edit, or another
+                    # device's own note at this path) -- not deleted, sent back for the client to
+                    # restore, and reported as a conflict. A tombstone carrying neither (an older
+                    # client) is applied unconditionally, as before.
+                    base_hash = client_meta["base_hash"]
+                    # The deleted version itself, when the client knows it: the version it had
+                    # just as surely as its merge base.
+                    local_hash = client_meta["local_hash"]
+                    conditional = bool(base_hash) or bool(local_hash) or synced_change_id is not None
+                    if conditional:
+                        allowed = s_hash in {h for h in (base_hash, local_hash) if h}
+                        if not allowed and synced_change_id:
+                            # A device that never fully synced (0) has seen nothing -- including a
+                            # path with no recorded change at all (e.g. one predating the journal).
+                            allowed = path_change_ids.get(path, 0) <= synced_change_id
+                        if not allowed:
+                            # What's there now (an upload can have landed since the scan), read
+                            # under the path's lock -- not the scan's view of it.
+                            denied.append(path)
+                            continue
+                    # The check above used this Delta's scan; the delete re-checks the file itself,
+                    # so a version written since (another device's upload) is never removed.
+                    expected_hash = s_hash if conditional else None
+                    # Offloaded to a worker thread (file I/O + DB writes) so this doesn't block
+                    # other clients' RPCs while it runs.
                     client_metadata = dict(context.invocation_metadata())
                     device_name = unquote(client_metadata.get("x-device-name", "Unknown Device"))
                     user_name = unquote(client_metadata.get("x-user-name", "Unknown User"))
-                    meta = await asyncio.to_thread(
-                        self._delete_on_server, vault_path, owner_username, request.vault_id, path,
-                        server_meta, c_time, s_time, device_name, user_name
+                    meta = await vault_slots.run_for_vault(
+                        owner_username, request.vault_id, self._delete_on_server, vault_path, owner_username, request.vault_id, path,
+                        server_meta, c_time, s_time, device_name, user_name, expected_hash
                     )
+                    if meta.get("refused"):
+                        current = meta.get("current") or server_meta
+                        need_download.append(wire_types.FileMeta(**{k: current[k] for k in ("path", "modified_at_ms", "size_bytes", "content_hash", "is_deleted")}))
+                        conflicts.append(path)
+                        continue
                     server_files[path] = meta
                     continue
 
@@ -399,23 +767,44 @@ class SyncServiceServicer:
                         # (a safety pin against ending up out of sync)
                         need_upload.append(path)
 
+        # The refused tombstones get what's there now (an upload can have landed since the scan),
+        # read in one go -- not the scan's view of them.
+        if denied:
+            currents = await asyncio.to_thread(self._current_metas, owner_username, request.vault_id, denied)
+            had = await asyncio.to_thread(self._history_hashes, owner_username, request.vault_id, denied)
+            for path in denied:
+                current = currents.get(path)
+                if current is None:
+                    continue  # gone altogether (a purge): nothing to send back
+                need_download.append(wire_types.FileMeta(**_meta_fields(current)))
+                # A conflict only where the device demonstrably had a server version (one of the
+                # hashes it sent is in this path's history) that has since changed -- the client
+                # tells the user its delete was undone. Otherwise (a version the server never had,
+                # e.g. a never-synced note renamed away while another device has its own there)
+                # refused silently: the server's file just comes down. Deleted meanwhile too: both
+                # sides agree -- not a conflict.
+                sent = {client_files[path]["base_hash"], client_files[path]["local_hash"]} - {""}
+                if not current.get("is_deleted") and sent & had.get(path, set()):
+                    conflicts.append(path)
+
         return wire_types.DeltaResponse(
             need_upload=need_upload,
             need_download=need_download,
-            conflicts=[]
+            conflicts=conflicts,
+            latest_change_id=latest_change_id,
+            latest_change_stamp=latest_change_stamp,
         )
 
     # ── server-side merge of bookmarks.json / community-plugins.json ─────────────────────────────
     # A push for one of these files that names the version it was based on (`base_hash`) is merged
     # against whatever the server holds now instead of overwriting it -- see config_merge.py.
 
-    _merge_locks: Dict[tuple, threading.Lock] = {}
-    _merge_locks_guard = threading.Lock()
-
-    @classmethod
-    def _merge_lock(cls, owner_username: str, vault_id: str, rel_path: str) -> threading.Lock:
-        with cls._merge_locks_guard:
-            return cls._merge_locks.setdefault((owner_username, vault_id, rel_path), threading.Lock())
+    @staticmethod
+    def _merge_lock(owner_username: str, vault_id: str, rel_path: str):
+        # The vault's shared write lock (see path_locks.py) -- also taken by the scan, history
+        # restores and the MCP note tools, so nothing writes between a conditional delete's check
+        # and its remove.
+        return path_locks.path_lock(owner_username, vault_id, rel_path)
 
     def _merge_base_dir(self, owner_username: str, vault_id: str, rel_path: str) -> str:
         key = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:16]
@@ -501,6 +890,10 @@ class SyncServiceServicer:
         `base_hash` (optional, only sent for bookmarks.json / community-plugins.json): the content
         hash the uploading device last synced ("0" = none). When the server's current version
         differs from it, the two are merged instead of the older one being overwritten."""
+        # Refused, not rewritten, when not in normal form: stored under another key than the
+        # client's, the file would upload and download again on every sync.
+        if _safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path):
+            return False, "Invalid path"
         calculated_hash = hashlib.sha256(data).hexdigest()
         if declared_hash and calculated_hash != declared_hash:
             return False, "Header/eof content hash mismatch"
@@ -508,7 +901,9 @@ class SyncServiceServicer:
             return False, f"Size mismatch: declared {declared_size}, got {len(data)}"
 
         merging = bool(base_hash) and is_server_merged_path(rel_path)
-        with (self._merge_lock(owner_username, vault_id, rel_path) if merging else nullcontext()):
+        # Always under the path's lock: a conditional delete of this path checks-then-removes under
+        # the same lock, so an upload can't land between its check and its remove.
+        with self._merge_lock(owner_username, vault_id, rel_path):
             if merging:
                 data, calculated_hash, modified_at_ms = self._merge_with_server_version(
                     owner_username, vault_id, rel_path, data, calculated_hash, modified_at_ms, base_hash,
@@ -521,12 +916,9 @@ class SyncServiceServicer:
                            modified_at_ms: int, calculated_hash: str, device_name: str, user_name: str):
         vault_path = self._get_vault_path(owner_username, vault_id)
         current_file_path = os.path.join(vault_path, rel_path)
-        temp_path = current_file_path + f".tmp-{secrets.token_hex(4)}"
-
         try:
+            # The destination folder first: the temp file's place depends on its filesystem.
             os.makedirs(os.path.dirname(current_file_path), exist_ok=True)
-            with open(temp_path, "wb") as f:
-                f.write(data)
 
             is_new_file = not os.path.exists(current_file_path)
             should_backup = True
@@ -539,9 +931,13 @@ class SyncServiceServicer:
                     history_rows = self.repository.get_history(owner_username, vault_id, rel_path)
                     should_backup = not history_rows
 
-            if os.path.exists(current_file_path):
-                os.remove(current_file_path)
-            os.rename(temp_path, current_file_path)
+            # Replaced in one step via a temp file a scan never sees (see vault_paths.replace_into):
+            # never removed first, so a failure leaves the old file as it was.
+            def fill(temp_path):
+                with open(temp_path, "wb") as f:
+                    f.write(data)
+
+            replace_into(vault_path, current_file_path, fill, "upload")
             mtime_sec = modified_at_ms / 1000.0
             os.utime(current_file_path, (mtime_sec, mtime_sec))
             if is_server_merged_path(rel_path):
@@ -584,24 +980,55 @@ class SyncServiceServicer:
             return True, ""
         except Exception as e:
             logger.error(f"push finalize failed for {rel_path}: {e}", exc_info=True)
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
             return False, f"File move failed: {e}"
 
     def finalize_deduped_file(self, owner_username: str, vault_id: str, rel_path: str,
                                source_meta: dict, modified_at_ms: int,
-                               device_name: str, user_name: str) -> None:
+                               device_name: str, user_name: str) -> bool:
         """PR6: the server already has this exact content live at some other path in this vault
         (a content-hash dedup hit -- see ws_sync_resource.py's push_req handling), so no bytes
         were transferred. Hard-links (or copies, see _backup_file) the source file onto the new
         path and records it exactly like a real upload would."""
+        # The source's lock too, and it's re-checked under it: an upload or delete of the source
+        # since the lookup would give the new path other content than its recorded hash. False:
+        # not deduplicated -- the caller asks for the bytes instead.
+        if _safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path):
+            return False
+        with path_locks.path_lock(owner_username, vault_id, rel_path, source_meta["path"]):
+            current = self.repository.load_one(owner_username, vault_id, source_meta["path"])
+            source_path = os.path.join(self._get_vault_path(owner_username, vault_id), source_meta["path"])
+            if (current is None or current.get("is_deleted") or current.get("content_hash") != source_meta["content_hash"]
+                    or not os.path.exists(source_path)):
+                return False
+            # Another spelling of the same file (a case-only rename on a case-insensitive disk):
+            # removing the destination would remove the source.
+            if source_meta["path"].casefold() == rel_path.casefold():
+                return False
+            # Edited outside sync since the last scan: its bytes aren't the recorded hash.
+            try:
+                st = os.stat(source_path)
+            except OSError:
+                return False  # gone since the check
+            # (±1 ms: a float utime can read back truncated.)
+            if st.st_size != current.get("size_bytes") or abs(int(st.st_mtime * 1000) - (current.get("modified_at_ms") or 0)) > 1:
+                return False
+            return self._finalize_deduped_file_locked(owner_username, vault_id, rel_path, source_meta, modified_at_ms, device_name, user_name)
+
+    def _finalize_deduped_file_locked(self, owner_username: str, vault_id: str, rel_path: str,
+                                      source_meta: dict, modified_at_ms: int,
+                                      device_name: str, user_name: str) -> bool:
         vault_path = self._get_vault_path(owner_username, vault_id)
         source_path = os.path.join(vault_path, source_meta["path"])
         dest_path = os.path.join(vault_path, rel_path)
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        if os.path.exists(dest_path):
-            os.remove(dest_path)
-        _backup_file(source_path, dest_path)
+        # A copy of its own (not a hard link: setting this file's mtime would change the source's
+        # too), put in place with one os.replace.
+        try:
+            replace_into(vault_path, dest_path, lambda temp_path: shutil.copyfile(source_path, temp_path), "dedup")
+        except OSError:
+            if not os.path.exists(source_path):
+                return False  # the source went away: the caller asks for the bytes
+            raise
         mtime_sec = modified_at_ms / 1000.0
         os.utime(dest_path, (mtime_sec, mtime_sec))
         if is_server_merged_path(rel_path):
@@ -641,6 +1068,7 @@ class SyncServiceServicer:
 
         if self.change_notifier is not None:
             self.change_notifier.notify_change(owner_username, vault_id, meta)
+        return True
 
     async def DownloadFiles(self, request, context):
         CHUNK_SIZE = 256 * 1024
@@ -768,6 +1196,9 @@ class SyncServiceServicer:
         try:
             owner_username = self._verify_vault_access(request.vault_id, context)
             row = self.repository.get_history_by_id(owner_username, request.history_id)
+            # Another vault's entry is "not found" here, never copied into or served from this one.
+            if row and row.get("vault_id") != request.vault_id:
+                row = None
             if not row:
                 await context.abort(StatusCode.NOT_FOUND, "History version not found")
                 return
@@ -818,6 +1249,9 @@ class SyncServiceServicer:
             owner_username = self._verify_vault_access(request.vault_id, context)
             # 1. Look up the history entry in the DB
             row = self.repository.get_history_by_id(owner_username, request.history_id)
+            # Another vault's entry is "not found" here, never copied into or served from this one.
+            if row and row.get("vault_id") != request.vault_id:
+                row = None
             if not row:
                 return wire_types.RestoreHistoryResponse(ok=False, error="History version not found")
 
@@ -827,6 +1261,11 @@ class SyncServiceServicer:
 
             # 2. Set the restore target path
             target_path = request.path if request.path else row["path"]
+            # The metadata key is the normalized path ("./a.md", "dir//a.md" -> one file); a ".."
+            # that escapes the vault is still refused below.
+            target_path = posixpath.normpath(target_path.replace("\\", "/"))
+            if target_path in (".", "") or not writable_target(self._get_vault_path(owner_username, request.vault_id), target_path):
+                return wire_types.RestoreHistoryResponse(ok=False, error="Invalid target path")
 
             # 3. Locate the file on the server's physical storage
             vault_path = self._get_vault_path(owner_username, request.vault_id)
@@ -848,30 +1287,35 @@ class SyncServiceServicer:
             if dest_file_path != vault_path_abs and not dest_file_path.startswith(vault_path_abs + os.sep):
                 return wire_types.RestoreHistoryResponse(ok=False, error="Invalid target path (escape attempt)")
 
-            # 4. Create the directory and restore by overwriting
-            os.makedirs(os.path.dirname(dest_file_path), exist_ok=True)
+            # 4./5. Restore by overwriting, and record it -- under the path's write lock (shared with
+            # uploads and conditional deletes), in a worker thread so waiting for it doesn't block
+            # the event loop.
+            def restore_locked():
+                with path_locks.path_lock(owner_username, request.vault_id, target_path):
+                    os.makedirs(os.path.dirname(dest_file_path), exist_ok=True)
+                    # Overwrite with a copy, put in place with one os.replace (never removed first).
+                    # copyfile, not copy2: a fresh mtime, so the temp-dir sweep (files over an hour
+                    # old) can't take it before it lands -- the mtime is set below anyway.
+                    replace_into(vault_path, dest_file_path,
+                                 lambda temp_path: shutil.copyfile(backup_file_path, temp_path), "restore")
+                    # A restore counts as a new change, so mtime has to be set to now — otherwise
+                    # the client won't recognize it as newer and won't download it
+                    mtime_ms = int(time.time() * 1000)
+                    os.utime(dest_file_path, (mtime_ms / 1000.0, mtime_ms / 1000.0))
+                    restored = {
+                        "path": target_path,
+                        "modified_at_ms": mtime_ms,
+                        "size_bytes": row["size_bytes"],
+                        "content_hash": row["content_hash"],
+                        "is_deleted": False
+                    }
+                    with self.repository.batch() as batch:  # together (see _merge_and_save)
+                        batch.save_one(owner_username, request.vault_id, target_path, restored)
+                        batch.record_change(owner_username, request.vault_id, target_path, restored)
+                    return restored
 
-            # Overwrite by physically copying the file
-            if os.path.exists(dest_file_path):
-                os.remove(dest_file_path)
-            shutil.copy2(backup_file_path, dest_file_path)
-
-            # A restore counts as a new change, so mtime has to be set to now — otherwise the client
-            # won't recognize it as newer and won't download it
-            current_mtime_ms = int(time.time() * 1000)
-            mtime_sec = current_mtime_ms / 1000.0
-            os.utime(dest_file_path, (mtime_sec, mtime_sec))
-
-            # 5. Update the metadata DB
-            meta = {
-                "path": target_path,
-                "modified_at_ms": current_mtime_ms,
-                "size_bytes": row["size_bytes"],
-                "content_hash": row["content_hash"],
-                "is_deleted": False
-            }
-            self.repository.save_one(owner_username, request.vault_id, target_path, meta)
-            self.repository.record_change(owner_username, request.vault_id, target_path, meta)
+            meta = await vault_slots.run_for_vault(owner_username, request.vault_id, restore_locked)
+            current_mtime_ms = meta["modified_at_ms"]
 
             if self.change_notifier is not None:
                 self.change_notifier.notify_change(owner_username, request.vault_id, meta)
@@ -923,17 +1367,23 @@ class SyncServiceServicer:
         -- that's for a caller to handle (see ws_sync_resource.py's wiring)."""
         try:
             owner_username = self._verify_vault_access(request.vault_id, context)
-            backup_paths = await asyncio.to_thread(self.repository.purge_vault, owner_username, request.vault_id)
-            for backup_path in backup_paths:
-                try:
-                    if os.path.exists(backup_path):
-                        await asyncio.to_thread(os.remove, backup_path)
-                except Exception as backup_err:
-                    logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
-
             vault_path = self._get_vault_path(owner_username, request.vault_id)
-            if os.path.exists(vault_path):
-                await asyncio.to_thread(shutil.rmtree, vault_path)
+
+            def purge_locked():
+                # Under the vault lock, like the scan's save: no upload, delete or restore lands
+                # half way through (a live row for a file the rmtree removes).
+                with path_locks.vault_lock(owner_username, request.vault_id):
+                    backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
+                    for backup_path in backup_paths:
+                        try:
+                            if os.path.exists(backup_path):
+                                os.remove(backup_path)
+                        except Exception as backup_err:
+                            logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
+                    if os.path.exists(vault_path):
+                        shutil.rmtree(vault_path)
+
+            await vault_slots.run_for_vault(owner_username, request.vault_id, purge_locked)
 
             logger.info(f"Vault purged: owner={owner_username}, vault={request.vault_id}")
             return wire_types.PurgeResponse(ok=True)

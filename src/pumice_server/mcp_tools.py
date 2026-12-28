@@ -18,6 +18,8 @@ import os
 import time
 from typing import Callable, Optional
 
+from . import path_locks
+from .vault_paths import is_plain_vault_id, safe_rel_path
 from .e2ee import DecryptionError, decrypt, derive_key, encrypt
 
 
@@ -165,7 +167,12 @@ def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, r
     per-version backup files). Rejects any relative_path that would escape that directory, via a
     real path-component comparison (os.path.commonpath) rather than a string-prefix check, since
     e.g. ".../vault1" is not a prefix-safe boundary against ".../vault1x"."""
+    if not is_plain_vault_id(vault_id):
+        raise ToolError(f"Invalid vault_id: '{vault_id}'")
     vault_dir = os.path.abspath(os.path.join(data_dir, "vaults", owner_username, vault_id))
+    # One of the owner's own vaults (its folder under vaults/<owner>/).
+    if not os.path.isdir(vault_dir):
+        raise ToolError(f"No vault '{vault_id}' for this account")
     full_path = os.path.abspath(os.path.join(vault_dir, relative_path))
     if os.path.commonpath([vault_dir, full_path]) != vault_dir:
         raise ToolError(f"Invalid path: '{relative_path}' escapes the vault directory")
@@ -323,29 +330,9 @@ def _vault_looks_encrypted(
     return checked > 0 and failed == checked
 
 
-def write_note(
-    repository,
-    owner_username: str,
-    vault_id: str,
-    path: str,
-    content: str,
-    read_file: Callable[[str, str, str], bytes],
-    write_file: Callable[[str, str, str, bytes], dict],
-    e2ee_password: Optional[str] = None,
-    sample_size: int = 3,
-) -> dict:
-    """Creates or overwrites a note's current content. Unlike the read tools, a write can't afford
-    to guess wrong and let the caller retry -- a plaintext write into an E2EE vault immediately
-    syncs out and corrupts that file for every other device. So: if e2ee_password is given, it's
-    trusted outright and always used (explicit signal wins, same convention as the read tools). If
-    not given, existing files in the vault are sampled first (_vault_looks_encrypted) and the
-    write is refused, rather than silently writing plaintext, if the vault looks encrypted.
-
-    write_file does the actual disk write plus history backup-file creation (mirroring what a
-    normal client sync does via service.py's own scan-and-backup logic) and reports back the real
-    on-disk modified_at_ms/size_bytes/backup_file_path, which are then recorded via
-    repository.save_one/add_history so this shows up exactly like any other synced version --
-    visible to list_files/get_recent_notes and any other device's next sync."""
+def _encode_note(repository, owner_username: str, vault_id: str, content: str,
+                 read_file: Callable[[str, str, str], bytes], e2ee_password: Optional[str], sample_size: int):
+    # Reads only (the KDF, the encrypted-vault sampling): no lock needed.
     plaintext_bytes = content.encode("utf-8")
 
     if e2ee_password:
@@ -361,7 +348,11 @@ def write_note(
             )
         raw = plaintext_bytes
         encrypted = False
+    return raw, encrypted
 
+
+def _store_note(repository, owner_username: str, vault_id: str, path: str, raw: bytes, encrypted: bool,
+                write_file: Callable[[str, str, str, bytes], dict]) -> dict:
     write_result = write_file(owner_username, vault_id, path, raw)
     content_hash = hashlib.sha256(raw).hexdigest()
 
@@ -372,8 +363,10 @@ def write_note(
         "content_hash": content_hash,
         "is_deleted": False,
     }
-    repository.save_one(owner_username, vault_id, path, meta)
-    repository.record_change(owner_username, vault_id, path, meta)
+    # The metadata and its journal row together (all or nothing).
+    with repository.batch() as batch:
+        batch.save_one(owner_username, vault_id, path, meta)
+        batch.record_change(owner_username, vault_id, path, meta)
     repository.add_history(
         owner_username=owner_username,
         vault_id=vault_id,
@@ -389,7 +382,7 @@ def write_note(
     return {"path": path, "size_bytes": write_result["size_bytes"], "encrypted": encrypted}
 
 
-def delete_note(
+def _delete_note_unlocked(
     repository,
     owner_username: str,
     vault_id: str,
@@ -442,13 +435,14 @@ def delete_note(
         "content_hash": "",
         "is_deleted": True,
     }
-    repository.save_one(owner_username, vault_id, path, tombstone_meta)
-    repository.record_change(owner_username, vault_id, path, tombstone_meta)
+    with repository.batch() as batch:  # together (all or nothing)
+        batch.save_one(owner_username, vault_id, path, tombstone_meta)
+        batch.record_change(owner_username, vault_id, path, tombstone_meta)
 
     return {"path": path, "deleted": True}
 
 
-def rename_note(
+def _rename_note_unlocked(
     repository,
     owner_username: str,
     vault_id: str,
@@ -469,28 +463,41 @@ def rename_note(
         raise ToolError(f"No note found at '{old_path}' in this vault")
 
     existing_at_new_path = repository.load_one(owner_username, vault_id, new_path)
-    if existing_at_new_path is not None and not existing_at_new_path.get("is_deleted"):
+    # A database that holds both spellings as one key finds the note itself at a case-only new
+    # name: that's not another note in the way.
+    same_note = old_path.casefold() == new_path.casefold() and existing_at_new_path is not None and existing_at_new_path.get("path") == old_meta.get("path")
+    if existing_at_new_path is not None and not existing_at_new_path.get("is_deleted") and not same_note:
         raise ToolError(f"'{new_path}' already exists in this vault -- rename_note refuses to overwrite it")
 
     move_result = move_file(owner_username, vault_id, old_path, new_path)
 
-    repository.migrate_history_on_rename(owner_username, vault_id, old_path, new_path)
-
-    # migrate_history_on_rename() relabels file_metadata's path column in place -- no save_one
-    # call happens for either path, so without this the rename would be completely invisible to
-    # a client catching up from vault_change_log. Represented as delete(old_path) +
-    # create(new_path), matching #14_옵시디언싱크_정렬_구현계획.md's journal design for renames.
-    now_ms = int(time.time() * 1000)
-    repository.record_change(owner_username, vault_id, old_path, {
-        "path": old_path, "modified_at_ms": now_ms, "size_bytes": 0, "content_hash": "", "is_deleted": True,
-    })
-    repository.record_change(owner_username, vault_id, new_path, {
-        "path": new_path,
-        "modified_at_ms": old_meta["modified_at_ms"],
-        "size_bytes": old_meta["size_bytes"],
-        "content_hash": old_meta["content_hash"],
-        "is_deleted": False,
-    })
+    # The relabel, the old path's tombstone and both journal rows in one transaction (all or
+    # nothing: a moved row without its journal rows would be invisible to clients catching up).
+    with repository.batch() as batch:
+        batch.migrate_history_on_rename(owner_username, vault_id, old_path, new_path)
+        # A database that holds both spellings as one key (MySQL's default *_ci collation) still
+        # finds the moved row at old_path after a case-only rename: a tombstone there would be the
+        # moved note's own row.
+        one_key = old_path.casefold() == new_path.casefold() and batch.load_one(owner_username, vault_id, old_path) is not None
+        now_ms = int(time.time() * 1000)
+        # One dict for the stored tombstone and its journal row.
+        old_tombstone = {"path": old_path, "modified_at_ms": now_ms, "size_bytes": 0, "content_hash": "", "is_deleted": True}
+        # The relabel leaves no row at old_path: without a tombstone there, a device still holding
+        # the old file would be asked to upload it (a duplicate next to new_path) -- a case-only
+        # rename too, on a case-sensitive device. A case-insensitive one applies the delete before
+        # the download (and the client never deletes a non-indexed note path through the adapter).
+        # The journal: delete(old_path) + create(new_path), matching
+        # #14_옵시디언싱크_정렬_구현계획.md's journal design for renames.
+        if not one_key:
+            batch.save_one(owner_username, vault_id, old_path, old_tombstone)
+            batch.record_change(owner_username, vault_id, old_path, old_tombstone)
+        batch.record_change(owner_username, vault_id, new_path, {
+            "path": new_path,
+            "modified_at_ms": old_meta["modified_at_ms"],
+            "size_bytes": old_meta["size_bytes"],
+            "content_hash": old_meta["content_hash"],
+            "is_deleted": False,
+        })
 
     backup_file_path = move_result.get("backup_file_path")
     if backup_file_path:
@@ -508,3 +515,63 @@ def rename_note(
         )
 
     return {"old_path": old_path, "new_path": new_path}
+
+
+def _checked_path(path: str) -> str:
+    # The metadata key every other writer uses (normalized), and never outside the vault or in its
+    # temp dir.
+    safe = safe_rel_path(path)
+    if safe is None:
+        raise ToolError(f"Invalid path: '{path}'")
+    return safe
+
+
+# The note-writing tools take the same path write lock as uploads, history restores and
+# Delta's conditional deletes (see path_locks.py), so none of them lands between a conditional
+# delete's check and its remove.
+def write_note(repository, owner_username: str, vault_id: str, path: str, content: str,
+               read_file: Callable[[str, str, str], bytes], write_file: Callable[[str, str, str, bytes], dict],
+               e2ee_password: Optional[str] = None, sample_size: int = 3) -> dict:
+    """Creates or overwrites a note's current content. Unlike the read tools, a write can't afford
+    to guess wrong and let the caller retry -- a plaintext write into an E2EE vault immediately
+    syncs out and corrupts that file for every other device. So: if e2ee_password is given, it's
+    trusted outright and always used (explicit signal wins, same convention as the read tools). If
+    not given, existing files in the vault are sampled first (_vault_looks_encrypted) and the
+    write is refused, rather than silently writing plaintext, if the vault looks encrypted.
+
+    write_file does the actual disk write plus history backup-file creation (mirroring what a
+    normal client sync does via service.py's own scan-and-backup logic) and reports back the real
+    on-disk modified_at_ms/size_bytes/backup_file_path, which are then recorded via
+    repository.save_one/add_history so this shows up exactly like any other synced version --
+    visible to list_files/get_recent_notes and any other device's next sync."""
+    prepared = prepare_note_write(repository, owner_username, vault_id, path, content, read_file, e2ee_password, sample_size)
+    return store_prepared_note(repository, owner_username, vault_id, prepared, write_file)
+
+
+def prepare_note_write(repository, owner_username: str, vault_id: str, path: str, content: str,
+                       read_file: Callable[[str, str, str], bytes], e2ee_password: Optional[str] = None,
+                       sample_size: int = 3) -> dict:
+    """write_note's first phase: checks the path and encodes the content (the KDF, the
+    encrypted-vault sampling) -- reads only, no lock (and, from mcp_resource, no vault slot)."""
+    path = _checked_path(path)
+    raw, encrypted = _encode_note(repository, owner_username, vault_id, content, read_file, e2ee_password, sample_size)
+    return {"path": path, "raw": raw, "encrypted": encrypted}
+
+
+def store_prepared_note(repository, owner_username: str, vault_id: str, prepared: dict,
+                        write_file: Callable[[str, str, str, bytes], dict]) -> dict:
+    """write_note's second phase: the write, under the path's lock."""
+    with path_locks.path_lock(owner_username, vault_id, prepared["path"]):
+        return _store_note(repository, owner_username, vault_id, prepared["path"], prepared["raw"], prepared["encrypted"], write_file)
+
+
+def delete_note(repository, owner_username: str, vault_id: str, path: str, *args, **kwargs) -> dict:
+    path = _checked_path(path)
+    with path_locks.path_lock(owner_username, vault_id, path):
+        return _delete_note_unlocked(repository, owner_username, vault_id, path, *args, **kwargs)
+
+
+def rename_note(repository, owner_username: str, vault_id: str, old_path: str, new_path: str, *args, **kwargs) -> dict:
+    old_path, new_path = _checked_path(old_path), _checked_path(new_path)
+    with path_locks.path_lock(owner_username, vault_id, old_path, new_path):
+        return _rename_note_unlocked(repository, owner_username, vault_id, old_path, new_path, *args, **kwargs)
