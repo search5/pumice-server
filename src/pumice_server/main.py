@@ -116,7 +116,7 @@ def main():
         reactor.suggestThreadPoolSize(50)
         pyramid_resource = WSGIResource(reactor, reactor.getThreadPool(), final_pyramid_app)
 
-        change_notifier = ChangeNotifier()
+        change_notifier = ChangeNotifier(dispatch=reactor.callFromThread)
         servicer = SyncServiceServicer(data_dir=args.data_dir, repository=repository, change_notifier=change_notifier)
         mcp_resource = McpResource(repository, args.data_dir)
         ws_resource = make_ws_sync_resource(repository, servicer, change_notifier)

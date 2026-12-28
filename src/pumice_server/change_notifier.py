@@ -17,12 +17,16 @@ changed" signal, matching real Obsidian Sync's push op -- callers with a batch o
 diff_changed_files() below, rather than once per batch.
 """
 
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 
 class ChangeNotifier:
-    def __init__(self) -> None:
+    def __init__(self, dispatch: Optional[Callable[..., None]] = None) -> None:
         self._listeners: Dict[Tuple[str, str], List[Callable[[dict], None]]] = {}
+        # How a callback is run: the server passes reactor.callFromThread, since changes are
+        # recorded on worker threads and a connection's transport may only be written from the
+        # reactor's. None (tests): called right away.
+        self._dispatch = dispatch
 
     def subscribe(self, owner: str, vault_id: str, on_change: Callable[[dict], None]) -> Callable[[], None]:
         """Registers on_change to run on every notify_change(owner, vault_id, file_meta) call
@@ -42,7 +46,10 @@ class ChangeNotifier:
         # Copied to a list before iterating: a callback could itself subscribe/unsubscribe
         # (e.g. re-entrant cleanup), which would otherwise mutate the list being iterated.
         for on_change in list(self._listeners.get((owner, vault_id), [])):
-            on_change(file_meta)
+            if self._dispatch is None:
+                on_change(file_meta)
+            else:
+                self._dispatch(on_change, file_meta)
 
 
 def _normalize_metadata(files: dict) -> dict:

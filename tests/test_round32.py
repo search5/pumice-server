@@ -650,3 +650,26 @@ def test_mcp_delete_whose_remove_fails_leaves_no_backup(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "remove", real_remove)
     assert note.exists()
     assert not list((tmp_path / "history").rglob("*.bak"))
+
+
+# Round 48 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_vault_folder_out_of_sight_tombstones_nothing(tmp_path):
+    import shutil
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    shutil.move(str(note.parent), str(tmp_path / "unmounted"))
+    servicer._scan_and_merge(str(note.parent), "alice", "vault1")
+    assert r.load_one("alice", "vault1", "note.md")["is_deleted"] is False
+
+
+def test_change_callbacks_go_through_the_dispatcher():
+    from pumice_server.change_notifier import ChangeNotifier
+    queued, seen = [], []
+    n = ChangeNotifier(dispatch=lambda fn, *a: queued.append((fn, a)))
+    n.subscribe("alice", "v", seen.append)
+    n.notify_change("alice", "v", {"path": "a.md"})
+    assert seen == [] and len(queued) == 1
+    fn, a = queued[0]
+    fn(*a)
+    assert seen == [{"path": "a.md"}]
