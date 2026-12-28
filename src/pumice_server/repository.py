@@ -398,6 +398,10 @@ class MetadataRepository(ABC):
     def get_total_size_bytes(self, owner_username: str) -> int:
         pass
 
+    def owner_vault_ids(self, owner_username: str) -> list:
+        """Every vault id the owner has rows for (none known by default)."""
+        return []
+
     @abstractmethod
     def purge_vault(self, owner_username: str, vault_id: str) -> list:
         pass
@@ -458,10 +462,12 @@ def _as_text(value):
 NAME_COLUMN_WIDTH = 100  # device_name / user_name columns
 
 
-def _fit_name(value):
-    # A client-chosen device or user name, cut to its column (a longer one would fail the insert --
-    # and with it a whole upload batch -- on every database that enforces VARCHAR widths).
-    return value[:NAME_COLUMN_WIDTH] if isinstance(value, str) else value
+def _fit_name(value) -> str:
+    # A client-chosen device or user name, as text cut to its column (a longer one, or a number,
+    # would fail the insert -- and with it a whole upload batch -- on a database that checks).
+    if value is None:
+        return ""
+    return (value if isinstance(value, str) else str(value))[:NAME_COLUMN_WIDTH]
 
 
 # How long a SQLite writer waits for another one's transaction before giving up.
@@ -1739,6 +1745,15 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 )
             ).scalar()
             return int(total) if total is not None else 0
+
+    def owner_vault_ids(self, owner_username: str) -> list:
+        """Every vault id the owner has rows for (file_metadata)."""
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(self._file_metadata.c.vault_id).where(
+                    self._file_metadata.c.owner_username == owner_username).distinct()
+            ).fetchall()
+        return [self._dec(r[0]) for r in rows]
 
     def purge_vault(self, owner_username: str, vault_id: str) -> list:
         """Deletes every file_metadata/file_history row for (owner, vault) and returns the

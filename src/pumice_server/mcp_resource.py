@@ -315,7 +315,15 @@ class McpResource(Resource):
         full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path,
                                                refuse_trailing_space=self._pads, changing=True)
         backup_file_path = None
-        if os.path.exists(full_path):
+        try:
+            os.stat(full_path)
+            present = True
+        except (FileNotFoundError, NotADirectoryError):
+            present = False
+        except OSError as e:
+            # Can't tell: never a tombstone without the backup and the remove (as sync deletes).
+            raise ToolError(f"Can't read '{path}' right now ({e}); not deleted")
+        if present:
             backup_file_path = self._backup_vault_file(owner_username, vault_id, full_path)
             os.remove(full_path)
         return {"backup_file_path": backup_file_path, "deleted_at_ms": int(time.time() * 1000)}
