@@ -428,6 +428,15 @@ class SyncServiceServicer:
                 for path, known in metadata_files.items():
                     if path.startswith(prefix) and path not in current_files:
                         current_files[path] = _meta_fields(known)
+        else:
+            # No vault folder to list (a network mount that dropped, an unplugged disk): what's
+            # known isn't gone, only out of sight -- never a tombstone for every device. (A purge
+            # removes the rows with the folder; deletes go through the writers.)
+            live = {p: m for p, m in metadata_files.items() if not m.get("is_deleted")}
+            if live:
+                logger.warning(f"Vault folder {vault_path} isn't there; keeping the {len(live)} known files")
+                for path, known in live.items():
+                    current_files[path] = _meta_fields(known)
         return current_files
 
     @staticmethod
