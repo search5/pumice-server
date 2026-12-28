@@ -221,6 +221,20 @@ def test_push_req_skips_data_entirely_when_the_content_already_exists_live_in_th
     assert copied.read_bytes() == content
 
 
+def test_push_req_asks_for_the_bytes_when_the_dedup_source_changed_before_it_was_linked(tmp_path, repo):
+    session, sender, servicer = make_authenticated_session(tmp_path, repo)
+    content = b"shared content"
+    push(session, sender, "original.md", content)
+    sender.sent.clear()
+    servicer.finalize_deduped_file = lambda *a, **k: False  # the source moved on meanwhile
+
+    push(session, sender, "copy.md", content)
+
+    assert sender.json_messages("push_res") == [{"op": "push_res", "payload": {"needData": True}}]
+    copied = tmp_path / "vaults" / "alice" / "vault1" / "copy.md"
+    assert copied.read_bytes() == content
+
+
 def test_push_req_dedup_does_not_match_a_different_vault(tmp_path, repo):
     repo.create_device_token("tok-bob", "bob", "bobs-device", 0)
     bob_servicer = SyncServiceServicer(data_dir=str(tmp_path), repository=repo)

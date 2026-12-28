@@ -372,7 +372,9 @@ def test_delete_on_server_still_deletes_file_when_backup_fails(tmp_path, repo, m
     assert repo.get_history("alice", "vault1", "note.md") == []
 
 
-def test_delete_on_server_still_records_tombstone_when_os_remove_fails(tmp_path, repo, monkeypatch):
+def test_delete_on_server_records_no_tombstone_when_os_remove_fails(tmp_path, repo, monkeypatch):
+    # The file is still on disk: a "deleted" tombstone over it would just be undone by the next
+    # scan (and flip-flop other devices) -- refused instead, so the client gets the file back.
     servicer = make_servicer(tmp_path, repo)
     vault_path = tmp_path / "vaults" / "alice" / "vault1"
     vault_path.mkdir(parents=True)
@@ -388,20 +390,14 @@ def test_delete_on_server_still_records_tombstone_when_os_remove_fails(tmp_path,
 
     monkeypatch.setattr(os, "remove", raising_remove)
 
-    meta = servicer._delete_on_server(
+    result = servicer._delete_on_server(
         str(vault_path), "alice", "vault1", "note.md", None,
         c_time=10, s_time=20, device_name="dev1", user_name="user1",
     )
 
-    # os.remove() failing (outer except at 278-279) still leaves the physical file in place...
     assert file_path.exists()
-    # ...but the tombstone metadata is recorded regardless (it's outside the try/except).
-    assert meta["is_deleted"] is True
-    stored = repo.load_one("alice", "vault1", "note.md")
-    assert stored["is_deleted"] is True
-    # The backup itself succeeded before the (mocked) os.remove failure, so history exists.
-    history_rows = repo.get_history("alice", "vault1", "note.md")
-    assert len(history_rows) == 2
+    assert result["refused"] is True
+    assert repo.load_one("alice", "vault1", "note.md") is None
 
 
 def test_delete_on_server_when_file_missing_on_disk_still_records_tombstone(tmp_path, repo):

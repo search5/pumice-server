@@ -3,6 +3,8 @@ independent of the mcp SDK's types.Tool/CallToolResult wrapping, which is thin g
 per 10절 (실제 MCP 클라이언트 연동 확인). This only tests "given a tool name and a raw arguments
 dict, does the right pumice-server call happen with the right, validated arguments."
 """
+from contextlib import contextmanager
+
 
 import pytest
 
@@ -58,6 +60,10 @@ class FakeRepository:
 
     def record_change(self, owner_username, vault_id, path, meta):
         self.calls.append(("record_change", owner_username, vault_id, path, meta))
+
+    @contextmanager
+    def batch(self):
+        yield self
 
     def add_history(self, **kwargs):
         self.calls.append(("add_history", kwargs))

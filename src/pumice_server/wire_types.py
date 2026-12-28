@@ -23,12 +23,24 @@ class FileMeta:
     size_bytes: int
     content_hash: str
     is_deleted: bool = False
+    # Tombstones only: the hash of the server version the client last had at this path (its
+    # merge base), or "" if it doesn't know -- see SyncServiceServicer.Delta's conditional delete.
+    base_hash: str = ""
+    # A tombstone's deleted version itself (its hash as stored here), when the client knows it.
+    local_hash: str = ""
 
 
 @dataclass
 class DeltaRequest:
     vault_id: str
     local_files: List[FileMeta] = field(default_factory=list)
+    # The server change id as of the client's last full sync (DeltaResponse.latest_change_id it
+    # got back then, recorded only once that sync applied everything), 0 if it has never fully
+    # synced -- or None for an older client that doesn't send it at all.
+    synced_change_id: Optional[int] = None
+    # The latest_change_stamp that came with that id: a cursor is only trusted while the server's
+    # row for that id still carries it (a restored DB reissues ids; another server has its own).
+    synced_change_stamp: Optional[int] = None
 
 
 @dataclass
@@ -36,6 +48,11 @@ class DeltaResponse:
     need_upload: List[str] = field(default_factory=list)
     need_download: List[FileMeta] = field(default_factory=list)
     conflicts: List[str] = field(default_factory=list)
+    # The vault's latest change id as of this Delta -- the client's next synced_change_id once it
+    # has applied this sync.
+    latest_change_id: int = 0
+    # Identifies that change row (its recorded_at_ms), for synced_change_stamp.
+    latest_change_stamp: Optional[int] = None
 
 
 @dataclass

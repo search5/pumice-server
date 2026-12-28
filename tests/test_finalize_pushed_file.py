@@ -174,14 +174,14 @@ def test_finalize_pushed_file_swallows_a_backup_failure_and_still_succeeds(tmp_p
 
 
 def test_finalize_pushed_file_acks_a_failure_and_cleans_up_the_temp_file_on_a_move_failure(tmp_path, repo, monkeypatch):
-    real_rename = os.rename
+    real_replace = os.replace
 
-    def failing_rename(src, dst):
+    def failing_replace(src, dst):
         if str(dst).endswith("note.md"):
             raise OSError("simulated: rename failed")
-        return real_rename(src, dst)
+        return real_replace(src, dst)
 
-    monkeypatch.setattr(os, "rename", failing_rename)
+    monkeypatch.setattr(os, "replace", failing_replace)
     servicer = make_servicer(tmp_path, repo)
     content = b"this file's move will fail"
     content_hash = hashlib.sha256(content).hexdigest()
@@ -191,6 +191,7 @@ def test_finalize_pushed_file_acks_a_failure_and_cleans_up_the_temp_file_on_a_mo
     assert ok is False
     assert "File move failed" in err
     assert not any((tmp_path / "vaults" / "alice" / "vault1").glob("*.tmp-*"))
+    assert list((tmp_path / "vaults" / ".pumice-tmp").glob("*")) == []  # the temp file is gone too
 
 
 # ─── finalize_deduped_file ───────────────────────────────────────────────────────────────────
@@ -216,6 +217,7 @@ def test_finalize_deduped_file_records_metadata_matching_the_source_hash(tmp_pat
     source_meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
     (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)
     (tmp_path / "vaults" / "alice" / "vault1" / "original.md").write_bytes(b"hello")
+    os.utime((tmp_path / "vaults" / "alice" / "vault1" / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
     repo.save_one("alice", "vault1", "original.md", source_meta)
 
     servicer.finalize_deduped_file("alice", "vault1", "copy.md", source_meta, 2000, "dev", "user")
@@ -232,6 +234,7 @@ def test_finalize_deduped_file_records_a_change_log_entry_and_a_history_backup(t
     source_meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
     (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)
     (tmp_path / "vaults" / "alice" / "vault1" / "original.md").write_bytes(b"hello")
+    os.utime((tmp_path / "vaults" / "alice" / "vault1" / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
     repo.save_one("alice", "vault1", "original.md", source_meta)
 
     servicer.finalize_deduped_file("alice", "vault1", "copy.md", source_meta, 2000, "dev", "user")
@@ -254,6 +257,7 @@ def test_finalize_deduped_file_notifies_the_change_notifier(tmp_path, repo):
     source_meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
     (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)
     (tmp_path / "vaults" / "alice" / "vault1" / "original.md").write_bytes(b"hello")
+    os.utime((tmp_path / "vaults" / "alice" / "vault1" / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
     repo.save_one("alice", "vault1", "original.md", source_meta)
 
     servicer.finalize_deduped_file("alice", "vault1", "copy.md", source_meta, 2000, "dev", "user")
@@ -270,6 +274,7 @@ def test_finalize_deduped_file_overwrites_an_existing_file_at_the_destination_pa
     vault_dir = tmp_path / "vaults" / "alice" / "vault1"
     vault_dir.mkdir(parents=True)
     (vault_dir / "original.md").write_bytes(b"hello")
+    os.utime((vault_dir / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
     (vault_dir / "copy.md").write_bytes(b"stale content that must be replaced")
     repo.save_one("alice", "vault1", "original.md", source_meta)
 
@@ -296,9 +301,97 @@ def test_finalize_deduped_file_swallows_a_backup_failure_and_still_succeeds(tmp_
     vault_dir = tmp_path / "vaults" / "alice" / "vault1"
     vault_dir.mkdir(parents=True)
     (vault_dir / "original.md").write_bytes(b"hello")
+    os.utime((vault_dir / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
     repo.save_one("alice", "vault1", "original.md", source_meta)
 
     servicer.finalize_deduped_file("alice", "vault1", "copy.md", source_meta, 2000, "dev", "user")
 
     assert (vault_dir / "copy.md").read_bytes() == b"hello"
     assert repo.get_history("alice", "vault1", "copy.md") == []
+
+
+def test_finalize_deduped_file_falls_back_when_the_source_changed_since_it_was_found(tmp_path, repo):
+    # Another upload (or a delete) of the source landed between the lookup and the link: the new
+    # path would get other content than its recorded hash.
+    servicer = make_servicer(tmp_path, repo)
+    vault = tmp_path / "vaults" / "alice" / "vault1"
+    vault.mkdir(parents=True)
+    (vault / "original.md").write_bytes(b"newer")
+    found = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
+    repo.save_one("alice", "vault1", "original.md", dict(found, content_hash="h2"))
+
+    assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", found, 2000, "dev", "user") is False
+    assert not (vault / "copy.md").exists()
+    assert repo.load_one("alice", "vault1", "copy.md") is None
+
+
+def test_finalize_deduped_file_holds_the_sources_lock_too(tmp_path, repo, monkeypatch):
+    import threading
+    import pumice_server.service as service_module
+    from pumice_server import path_locks
+    servicer = make_servicer(tmp_path, repo)
+    vault = tmp_path / "vaults" / "alice" / "vault1"
+    vault.mkdir(parents=True)
+    (vault / "original.md").write_bytes(b"hello")
+    os.utime((vault / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
+    meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
+    repo.save_one("alice", "vault1", "original.md", meta)
+    held = []
+    real_backup = service_module._backup_file
+
+    def backup(src, dst):
+        got = threading.Event()
+
+        def probe():
+            with path_locks.path_lock("alice", "vault1", "original.md"):
+                got.set()
+
+        threading.Thread(target=probe, daemon=True).start()
+        held.append(not got.wait(0.2))
+        return real_backup(src, dst)
+
+    monkeypatch.setattr(service_module, "_backup_file", backup)
+    assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", meta, 2000, "dev", "user") is True
+    assert held[0] is True
+
+
+def test_finalize_deduped_file_falls_back_when_the_source_on_disk_isnt_what_its_metadata_says(tmp_path, repo):
+    # Edited outside sync since the last scan: its bytes aren't the recorded hash any more.
+    servicer = make_servicer(tmp_path, repo)
+    vault = tmp_path / "vaults" / "alice" / "vault1"
+    vault.mkdir(parents=True)
+    (vault / "original.md").write_bytes(b"edited outside sync")
+    meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
+    repo.save_one("alice", "vault1", "original.md", meta)
+    assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", meta, 2000, "dev", "user") is False
+    assert not (vault / "copy.md").exists()
+
+
+def test_finalize_deduped_file_never_links_a_file_onto_another_spelling_of_itself(tmp_path, repo):
+    # On a case-insensitive disk removing "a.md" removes "A.md": the only copy.
+    servicer = make_servicer(tmp_path, repo)
+    vault = tmp_path / "vaults" / "alice" / "vault1"
+    vault.mkdir(parents=True)
+    src = vault / "A.md"
+    src.write_bytes(b"hello")
+    st = src.stat()
+    meta = {"path": "A.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": int(st.st_mtime * 1000), "is_deleted": False}
+    repo.save_one("alice", "vault1", "A.md", meta)
+    assert servicer.finalize_deduped_file("alice", "vault1", "a.md", meta, 2000, "dev", "user") is False
+    assert src.read_bytes() == b"hello"
+
+
+def test_finalize_deduped_file_copies_rather_than_hard_links(tmp_path, repo):
+    # A shared inode: setting the new file's mtime would change the source's too (a spurious
+    # change, and the next dedup of it refused).
+    servicer = make_servicer(tmp_path, repo)
+    vault = tmp_path / "vaults" / "alice" / "vault1"
+    vault.mkdir(parents=True)
+    src = vault / "original.md"
+    src.write_bytes(b"hello")
+    os.utime(src, (0.001, 0.001))
+    meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
+    repo.save_one("alice", "vault1", "original.md", meta)
+    assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", meta, 2000, "dev", "user") is True
+    assert os.stat(src).st_ino != os.stat(vault / "copy.md").st_ino
+    assert int(os.stat(src).st_mtime * 1000) == 1

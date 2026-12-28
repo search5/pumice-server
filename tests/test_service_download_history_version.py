@@ -66,3 +66,18 @@ def test_download_history_version_yields_wire_types_file_chunks(tmp_path, repo):
     assert data_bytes == content
     eof = chunks[-1].eof
     assert eof.content_hash == hashlib.sha256(content).hexdigest()
+
+
+def test_download_history_version_wont_serve_another_vaults_entry(tmp_path, repo):
+    repo.create_device_token("tok", "alice", "test-device", 0)
+    servicer = SyncServiceServicer(data_dir=str(tmp_path), repository=repo)
+    (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)
+    other = tmp_path / "vaults" / "alice" / "vault2"
+    other.mkdir(parents=True)
+    (other / "secret.md").write_bytes(b"vault2 only")
+    servicer._scan_and_merge(str(other), "alice", "vault2")
+    history_id = repo.get_history("alice", "vault2", "secret.md")[0]["history_id"]
+
+    request = wire_types.HistoryVersionDownloadRequest(vault_id="vault1", path="secret.md", history_id=history_id)
+    with pytest.raises(RuntimeError, match="not found"):
+        asyncio.run(_collect(servicer.DownloadHistoryVersion(request, FakeContext())))

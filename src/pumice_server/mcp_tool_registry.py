@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 
 from . import mcp_tools
 from .mcp_tools import ToolError
+from .vault_paths import is_plain_vault_id
 
 TOOL_SCHEMAS: dict[str, dict] = {
     "list_vaults": {"type": "object", "properties": {}},
@@ -167,6 +168,15 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 }
 
 
+def _require_vault_id(arguments: dict) -> str:
+    # A plain folder name under the owner's vaults/: never ".", "..", empty or with a separator --
+    # vaults/<owner>/.. would reach every other owner's vaults.
+    vault_id = _require_str(arguments, "vault_id")
+    if not is_plain_vault_id(vault_id):
+        raise ToolError(f"Invalid vault_id: '{vault_id}'")
+    return vault_id
+
+
 def _require_str(arguments: dict, key: str) -> str:
     value = arguments.get(key)
     if not isinstance(value, str) or not value:
@@ -200,11 +210,11 @@ def dispatch_tool_call(
         return mcp_tools.list_vaults(repository, owner_username)
 
     if tool_name == "list_files":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         return mcp_tools.list_files(repository, owner_username, vault_id)
 
     if tool_name == "get_file_history":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         path = _require_str(arguments, "path")
         return mcp_tools.get_file_history(repository, owner_username, vault_id, path)
 
@@ -218,16 +228,16 @@ def dispatch_tool_call(
         )
 
     if tool_name == "list_published_files":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         return mcp_tools.list_published_files(repository, owner_username, vault_id)
 
     if tool_name == "get_recent_notes":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         limit = _require_positive_int(arguments, "limit", default=20)
         return mcp_tools.get_recent_notes(repository, owner_username, vault_id, limit=limit)
 
     if tool_name == "search_notes":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         query = _require_str(arguments, "query")
         if read_vault_file is None:
             raise ToolError("search_notes is not available: no vault file reader was configured")
@@ -237,7 +247,7 @@ def dispatch_tool_call(
         )
 
     if tool_name == "read_note":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         path = _require_str(arguments, "path")
         if read_vault_file is None:
             raise ToolError("read_note is not available: no vault file reader was configured")
@@ -247,7 +257,7 @@ def dispatch_tool_call(
         )
 
     if tool_name == "search_by_frontmatter":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         key = _require_str(arguments, "key")
         value = _require_str(arguments, "value")
         if read_vault_file is None:
@@ -258,7 +268,7 @@ def dispatch_tool_call(
         )
 
     if tool_name == "write_note":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         path = _require_str(arguments, "path")
         content = arguments.get("content")
         if not isinstance(content, str):
@@ -280,14 +290,14 @@ def dispatch_tool_call(
         )
 
     if tool_name == "delete_note":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         path = _require_str(arguments, "path")
         if delete_vault_file is None:
             raise ToolError("delete_note is not available: no vault file deleter was configured")
         return mcp_tools.delete_note(repository, owner_username, vault_id, path, delete_file=delete_vault_file)
 
     if tool_name == "rename_note":
-        vault_id = _require_str(arguments, "vault_id")
+        vault_id = _require_vault_id(arguments)
         old_path = _require_str(arguments, "old_path")
         new_path = _require_str(arguments, "new_path")
         if move_vault_file is None:
@@ -297,3 +307,18 @@ def dispatch_tool_call(
         )
 
     raise ToolError(f"Unknown tool: {tool_name}")
+
+
+def prepare_write_note(repository, owner_username: str, arguments: dict, read_vault_file=None) -> dict:
+    """write_note's lock-free first phase (validation, then mcp_tools.prepare_note_write), for a
+    caller that runs it apart from the locked write (mcp_resource: outside the vault's slots)."""
+    vault_id = _require_vault_id(arguments)
+    path = _require_str(arguments, "path")
+    content = arguments.get("content")
+    if not isinstance(content, str):
+        raise ToolError("content is required and must be a string")
+    if read_vault_file is None:
+        raise ToolError("write_note is not available: no vault file reader was configured")
+    e2ee_password = arguments.get("e2ee_password") or None
+    return mcp_tools.prepare_note_write(repository, owner_username, vault_id, path, content,
+                                        read_file=read_vault_file, e2ee_password=e2ee_password)

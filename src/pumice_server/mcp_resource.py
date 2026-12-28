@@ -32,8 +32,11 @@ from mcp_types import JSONRPCRequest, jsonrpc_message_adapter
 from twisted.web.resource import Resource
 from twisted.web.server import NOT_DONE_YET, Request
 
-from .mcp_tool_registry import TOOL_DESCRIPTIONS, TOOL_SCHEMAS, dispatch_tool_call
+from .mcp_tool_registry import TOOL_DESCRIPTIONS, TOOL_SCHEMAS, dispatch_tool_call, prepare_write_note
+from . import mcp_tools
+from . import vault_slots
 from .mcp_tools import ToolError, resolve_vault_file_path
+from .vault_paths import replace_into, writable_target
 from .request_auth import StreamingAuthError, resolve_owner_username
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,13 @@ class _McpSession:
         self.send_to_server = send_to_server
         self.receive_from_server = receive_from_server
         self.task = task
+
+
+_LOCK_TAKING_TOOLS = {"write_note", "delete_note", "rename_note"}
+
+
+def _uses_vault_slots(tool_name: str, arguments: dict) -> bool:
+    return tool_name in _LOCK_TAKING_TOOLS and isinstance(arguments.get("vault_id"), str)
 
 
 class McpResource(Resource):
@@ -220,6 +230,28 @@ class McpResource(Resource):
         if not request.finished:
             request.finish()
 
+    async def _call_tool(self, repository, owner_username: str, name: str, arguments):
+        """Runs one tool call off the event loop. The note-writing tools take a vault's locks: they
+        go through its thread slots (see vault_slots) -- write_note only for its locked write, its
+        encoding (KDF, sampling) runs before, outside them. Read tools take no lock or slot."""
+        args = arguments if isinstance(arguments, dict) else {}
+        if not _uses_vault_slots(name, args):
+            return await asyncio.to_thread(
+                dispatch_tool_call, repository, owner_username, name, arguments,
+                read_vault_file=self._read_vault_file, write_vault_file=self._write_vault_file,
+                delete_vault_file=self._delete_vault_file, move_vault_file=self._move_vault_file,
+            )
+        vault_id = args["vault_id"]
+        if name == "write_note":
+            prepared = await asyncio.to_thread(prepare_write_note, repository, owner_username, args, self._read_vault_file)
+            return await vault_slots.run_for_vault(owner_username, vault_id, mcp_tools.store_prepared_note,
+                                                   repository, owner_username, vault_id, prepared, self._write_vault_file)
+        return await vault_slots.run_for_vault(
+            owner_username, vault_id, dispatch_tool_call, repository, owner_username, name, arguments,
+            read_vault_file=self._read_vault_file, write_vault_file=self._write_vault_file,
+            delete_vault_file=self._delete_vault_file, move_vault_file=self._move_vault_file,
+        )
+
     def _read_vault_file(self, owner_username: str, vault_id: str, path: str) -> bytes:
         full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path)
         with open(full_path, "rb") as f:
@@ -235,17 +267,19 @@ class McpResource(Resource):
         not continuous sync traffic, so the extra backup-per-write cost doesn't matter here, and
         skipping the dedup check keeps this simpler."""
         final_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path)
+        if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), path):
+            raise ToolError(f"Invalid path: '{path}'")
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
 
-        temp_dir = os.path.join(self._data_dir, "tmp", owner_username, vault_id)
-        os.makedirs(temp_dir, exist_ok=True)
-        temp_path = os.path.join(temp_dir, f"{secrets.token_hex(8)}.tmp")
-        with open(temp_path, "wb") as f:
-            f.write(raw)
+        # A temp file on the destination's filesystem (see vault_paths), put in place with one
+        # os.replace: never removed first, so a failure leaves the old note as it was.
+        vault_dir = os.path.join(self._data_dir, "vaults", owner_username, vault_id)
 
-        if os.path.exists(final_path):
-            os.remove(final_path)
-        os.rename(temp_path, final_path)
+        def fill(temp_path):
+            with open(temp_path, "wb") as f:
+                f.write(raw)
+
+        replace_into(vault_dir, final_path, fill, "mcp")
 
         stat = os.stat(final_path)
         modified_at_ms = int(stat.st_mtime * 1000)
@@ -284,6 +318,8 @@ class McpResource(Resource):
         file at its new location, even though content is unchanged)."""
         old_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, old_path)
         new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path)
+        if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), new_path):
+            raise ToolError(f"Invalid path: '{new_path}'")
         os.makedirs(os.path.dirname(new_full_path), exist_ok=True)
         os.rename(old_full_path, new_full_path)
         backup_file_path = self._backup_vault_file(owner_username, vault_id, new_full_path)
@@ -308,17 +344,8 @@ class McpResource(Resource):
                 # _handle_post's owner resolution above: this coroutine runs inside a plain
                 # asyncio.Task (server.run(), started via asyncio.ensure_future in
                 # _create_session), which can't directly await a Twisted Deferred.
-                result = await asyncio.to_thread(
-                    dispatch_tool_call,
-                    lifespan_ctx["repository"],
-                    lifespan_ctx["owner_username"],
-                    params.name,
-                    params.arguments,
-                    read_vault_file=self._read_vault_file,
-                    write_vault_file=self._write_vault_file,
-                    delete_vault_file=self._delete_vault_file,
-                    move_vault_file=self._move_vault_file,
-                )
+                result = await self._call_tool(lifespan_ctx["repository"], lifespan_ctx["owner_username"],
+                                               params.name, params.arguments)
                 text = json.dumps(result, ensure_ascii=False)
                 return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
             except ToolError as e:

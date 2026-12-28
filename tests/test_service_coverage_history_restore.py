@@ -259,7 +259,9 @@ def test_restore_history_version_returns_error_when_an_unexpected_exception_is_r
     def raise_on_save_one(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(repo, "save_one", raise_on_save_one)
+    # The metadata is written through a batch (with its journal row, in one transaction).
+    from pumice_server.repository import _SqlAlchemyBatch
+    monkeypatch.setattr(_SqlAlchemyBatch, "save_one", raise_on_save_one)
 
     request = wire_types.RestoreHistoryRequest(vault_id="vault1", path="note.md", history_id=history_id)
     response = asyncio.run(servicer.RestoreHistoryVersion(request, FakeContext()))
