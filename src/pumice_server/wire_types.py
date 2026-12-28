@@ -53,6 +53,10 @@ class DeltaResponse:
     latest_change_id: int = 0
     # Identifies that change row (its recorded_at_ms), for synced_change_stamp.
     latest_change_stamp: Optional[int] = None
+    # Client paths the store can't hold (e.g. a trailing space where the database's exact collation
+    # still compares space-padded): never asked for as uploads -- reported here instead. Optional:
+    # an older client just doesn't read it.
+    rejected_paths: List[str] = field(default_factory=list)
 
 
 @dataclass

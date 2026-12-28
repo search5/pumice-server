@@ -25,11 +25,16 @@ from .vault_paths import is_reserved_owner_name
 _PG_INDEX_UPGRADE_LOCK = 0x70756D69
 
 
-# Path keys compare exactly -- byte for byte, as on disk and in Python -- on every database: each
-# path column gets an exact (binary) collation (see _path_type), and an existing database is
-# converted at startup (_upgrade_path_collations). Nothing then has to guess how a collation folds
-# two spellings together. Where the exact collation available still compares space-padded (PAD
-# SPACE: 'a.md' = 'a.md '), paths ending in a space are refused (pads_trailing_spaces).
+# Key columns compare exactly -- byte for byte, as on disk and in Python -- on every database: each
+# path, vault_id and owner_username key column gets an exact (binary) collation (see _key_type), and
+# an existing database is converted at startup (_upgrade_path_collations). Nothing then has to guess
+# how a collation folds two spellings together. Where the exact collation available still compares
+# space-padded (PAD SPACE: 'a.md' = 'a.md '), paths ending in a space are refused
+# (pads_trailing_spaces). Whether a column is exact is decided by asking the database to compare,
+# never by the collation's name.
+PATH_LENGTH = 500
+OWNER_LENGTH = 100
+VAULT_ID_LENGTH = 255
 PATH_COLUMNS = (
     ("file_metadata", "path"),
     ("file_history", "path"),
@@ -39,7 +44,17 @@ PATH_COLUMNS = (
     ("published_file_aliases", "alias_path"),
     ("published_file_aliases", "path"),
 )
-PATH_LENGTH = 500
+_VAULT_KEY_TABLES = ("file_metadata", "file_history", "vault_change_log", "published_files",
+                     "plugin_enablement", "plugin_config", "vault_shares", "published_file_aliases",
+                     "custom_domains")
+# (table, column, length): every key column that must compare exactly.
+KEY_COLUMNS = tuple((t, c, PATH_LENGTH) for t, c in PATH_COLUMNS) + tuple(
+    (t, c, n) for t in _VAULT_KEY_TABLES for c, n in (("owner_username", OWNER_LENGTH), ("vault_id", VAULT_ID_LENGTH)))
+# Cross-instance locks for the startup conversion.
+_PG_COLLATION_UPGRADE_LOCK = 0x70756D63  # "pumc"
+_MYSQL_COLLATION_UPGRADE_LOCK = "pumice_collation_upgrade"
+_LOCK_WAIT_SECONDS = 10
+_COLLATION_NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _CUBRID_EXACT_COLLATION = "utf8_bin"
 
 
@@ -166,6 +181,10 @@ class MetadataRepository(ABC):
     # Whether the database's exact path collation still compares space-padded ('a.md' = 'a.md '):
     # then a path ending in a space is refused by every writer (see service._storable_path).
     pads_trailing_spaces = False
+    # Whether every key column (path, vault_id, owner_username) compares exactly. When not (an
+    # ALTER failed, a column in another charset), Delta runs degraded: a tombstone no longer
+    # deletes by cursor alone, only by a matching base_hash/local_hash.
+    exact_paths = True
 
     @abstractmethod
     def record_journal_baseline(self, owner_username: str, vault_id: str) -> None:
@@ -383,31 +402,64 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # CUBRID (oracle_style_empty_string=yes) stores '' as NULL, which a NOT NULL column refuses:
         # there an empty string is written as this sentinel and read back as '' (see _enc/_dec).
         self._empty_sentinel = self._empty_sentinel_for(self._dialect_name)
-        self._mysql_path_collation, mysql_pads = "utf8mb4_0900_bin", False
+        # The exact collation new MySQL/MariaDB key columns get, found by probing the server (None:
+        # detection failed -- then nothing existing is converted, see _upgrade_path_collations).
+        self._mysql_target = None
+        self._mysql_path_collation, mysql_pads = "utf8mb4_bin", True  # for create_all only
         if self._dialect_name in ("mysql", "mariadb"):
             try:
                 with self.engine.connect() as conn:
-                    self._mysql_path_collation, mysql_pads = self._mysql_exact_collation(conn)
+                    self._mysql_target = self._mysql_exact_collation(conn)
             except Exception as e:
-                logger.error(f"Could not choose the exact path collation ({e}); using utf8mb4_bin")
-                self._mysql_path_collation, mysql_pads = "utf8mb4_bin", True
-        # Where even the exact collation compares space-padded, a path ending in a space would be
-        # the same key as the one without it: such paths are refused (service/MCP writers, scan).
+                logger.error(f"Could not choose the exact key collation ({e}); existing columns are left as they are")
+            if self._mysql_target:
+                self._mysql_path_collation, mysql_pads = self._mysql_target
+        # Until the columns themselves are checked (_run_path_collation_upgrade).
         self.pads_trailing_spaces = mysql_pads if self._dialect_name in ("mysql", "mariadb") else self._pads_for(self._dialect_name)
+        self.exact_paths = True
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
 
     @staticmethod
-    def _mysql_exact_collation(conn):
-        """The exact collation to use for paths on MySQL/MariaDB, and whether it pads: a NO PAD
-        binary one where the server has it (MySQL 8 utf8mb4_0900_bin, MariaDB utf8mb4_nopad_bin),
-        else utf8mb4_bin, which compares trailing spaces away (PAD SPACE)."""
-        for name, pads in (("utf8mb4_0900_bin", False), ("utf8mb4_nopad_bin", False)):
-            if conn.execute(text("SELECT COLLATION_NAME FROM information_schema.COLLATIONS WHERE COLLATION_NAME = :name"),
-                            {"name": name}).first() is not None:
-                return name, pads
-        return "utf8mb4_bin", True
+    def _probe_mysql_collation(conn, name: str, charset: str = "utf8mb4"):
+        """How the database compares under collation `name`: (exact, pads), asked of the database
+        itself ('A' = 'a', 'a' = 'a ', 'e' = 'é'). None if it can't tell (unknown name, error)."""
+        if not _COLLATION_NAME.match(name or "") or not _COLLATION_NAME.match(charset or ""):
+            return None
+        try:
+            row = conn.execute(text(
+                f"SELECT _{charset}'A' = _{charset}'a' COLLATE {name} AS ci, "
+                f"_{charset}'a' = _{charset}'a ' COLLATE {name} AS pad, "
+                f"CONVERT(_utf8mb4'e' USING {charset}) = CONVERT(_utf8mb4'\u00e9' USING {charset}) COLLATE {name} AS ai"
+            )).first()
+        except Exception:
+            return None
+        if row is None:
+            return None
+        case_insensitive, pads, accent_insensitive = (bool(v) for v in row[:3])
+        return (not case_insensitive and not accent_insensitive), pads
+
+    @classmethod
+    def _mysql_exact_collation(cls, conn):
+        """The exact collation for key columns on MySQL/MariaDB and whether it pads, by probing:
+        a NO PAD binary one first (MariaDB utf8mb4_nopad_bin, MySQL 8 utf8mb4_0900_bin), else
+        utf8mb4_bin (PAD SPACE). None if detection fails."""
+        try:
+            version = str(conn.execute(text("SELECT VERSION()")).first()[0])
+        except Exception:
+            return None
+        order = (["utf8mb4_nopad_bin", "utf8mb4_0900_bin"] if "mariadb" in version.lower()
+                 else ["utf8mb4_0900_bin", "utf8mb4_nopad_bin"]) + ["utf8mb4_bin"]
+        padded = None
+        for name in order:
+            probed = cls._probe_mysql_collation(conn, name)
+            if probed is None or not probed[0]:
+                continue
+            if not probed[1]:
+                return name, False
+            padded = padded or (name, True)
+        return padded
 
     @staticmethod
     def _pads_for(dialect_name: str) -> bool:
@@ -418,61 +470,193 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     def _run_path_collation_upgrade(self) -> None:
         if self._dialect_name not in ("mysql", "mariadb", "postgresql", "cubrid"):
             return  # SQLite compares exactly (BINARY) already
-        target = self._mysql_path_collation if self._dialect_name in ("mysql", "mariadb") else (
-            _CUBRID_EXACT_COLLATION if self._dialect_name == "cubrid" else "C")
+        target = None
+        if self._dialect_name in ("mysql", "mariadb"):
+            target = self._mysql_target[0] if self._mysql_target else None
+        elif self._dialect_name == "cubrid":
+            target = _CUBRID_EXACT_COLLATION
         try:
             with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                self._upgrade_path_collations(conn, self._dialect_name, target)
-        except Exception as e:  # startup goes on, but visibly
-            logger.error(f"Could not check the path columns' collation: {e}")
+                states = self._upgrade_path_collations(conn, self._dialect_name, target)
+            self.exact_paths, pads = self._verdict(states)
+            self.pads_trailing_spaces = pads
+        except Exception as e:  # unknown counts as not exact
+            self.exact_paths = False
+            logger.error(f"Could not check the key columns' collation ({e}); "
+                         "conditional deletes no longer trust the cursor alone")
+            return
+        if not self.exact_paths:
+            inexact = sorted(f"{t}.{c}" for (t, c), (exact, _) in states.items() if not exact)
+            logger.error(f"Key columns don't compare exactly ({', '.join(inexact)}); "
+                         "conditional deletes no longer trust the cursor alone")
 
-    def _upgrade_path_collations(self, conn, dialect_name: str, target: Optional[str]) -> None:
-        """Converts each path column of an existing database to the exact collation, one column at a
-        time. Under a case-insensitive (or otherwise folding) collation no two rows can have keys
-        that differ only in spelling -- the database treated them as one -- so moving to an exact
-        collation can never make two rows collide on a key."""
-        cubrid_columns: Dict[str, Dict[str, tuple]] = {}
-        for table, column in PATH_COLUMNS:
-            try:
-                if dialect_name in ("mysql", "mariadb"):
-                    row = conn.execute(text(
-                        "SELECT COLLATION_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
-                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
-                    ), {"t": table, "c": column}).first()
-                    if row is None or row[0] == target:
-                        continue
-                    null = "NULL" if row[1] == "YES" else "NOT NULL"
-                    ddl = (f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` VARCHAR({PATH_LENGTH}) "
-                           f"CHARACTER SET utf8mb4 COLLATE {target} {null}")
-                elif dialect_name == "postgresql":
-                    # A deterministic collation (every built-in or libc one) already compares
-                    # exactly: equal means byte-equal. Only a nondeterministic ICU collation folds.
-                    row = conn.execute(text(
-                        "SELECT co.collisdeterministic FROM pg_attribute a "
-                        "JOIN pg_collation co ON co.oid = a.attcollation "
-                        "WHERE a.attrelid = to_regclass(:t) AND a.attname = :c"
-                    ), {"t": table, "c": column}).first()
-                    if row is None or row[0]:
-                        continue
-                    ddl = f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE VARCHAR({PATH_LENGTH}) COLLATE "C"'
-                else:  # cubrid
-                    if table not in cubrid_columns:
-                        rows = conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall()
-                        # Field, Type, Collation, Null, ...
-                        cubrid_columns[table] = {r[0]: (r[2], r[3]) for r in rows}
-                    info = cubrid_columns[table].get(column)
-                    if info is None or info[0] == target:
-                        continue
+    @staticmethod
+    def _verdict(states: Dict[tuple, tuple]):
+        """(all key columns exact, any path column pads) from the columns' actual behavior."""
+        exact = bool(states) and all(e for e, _ in states.values())
+        path_cols = set(PATH_COLUMNS)
+        pads = any(p for (t, c), (_, p) in states.items() if (t, c) in path_cols)
+        return exact, pads
+
+    def _upgrade_path_collations(self, conn, dialect_name: str, target: Optional[str]) -> Dict[tuple, tuple]:
+        """Converts each key column of an existing database to the exact collation, one column at a
+        time, and returns every key column's resulting behavior: (table, column) -> (exact, pads).
+
+        Judged by what the database does, never by names: a column already exact under any name
+        (an alias) is left alone; PAD SPACE -> NO PAD is an upgrade, NO PAD -> PAD never happens;
+        without a target (detection failed) nothing is converted. Under a case-insensitive (or
+        otherwise folding) collation no two rows can have keys that differ only in spelling -- the
+        database treated them as one -- so moving to an exact collation can't make two rows
+        collide on a key. On MySQL only utf8mb4 columns are converted: changing the charset could
+        re-encode bytes stored under another one (e.g. latin1 columns holding UTF-8 bytes); such a
+        column is left as it is, with a warning, and counts as not exact.
+
+        Runs under a cross-instance lock (PG advisory lock / MySQL GET_LOCK, skipped if another
+        instance holds it) with bounded lock waits; the columns are (re-)read under it."""
+        if dialect_name in ("mysql", "mariadb"):
+            return self._upgrade_mysql(conn, target)
+        if dialect_name == "postgresql":
+            return self._upgrade_postgres(conn)
+        return self._upgrade_cubrid(conn, target)
+
+    def _alter(self, conn, table: str, column: str, ddl: str) -> bool:
+        started = time.monotonic()
+        logger.info(f"Converting {table}.{column} to the exact key collation")
+        try:
+            conn.execute(text(ddl))
+        except Exception as e:  # the other columns still go; startup goes on
+            logger.error(f"Could not convert {table}.{column} to the exact key collation: {e}")
+            return False
+        logger.info(f"Converted {table}.{column} in {time.monotonic() - started:.1f}s")
+        return True
+
+    def _upgrade_mysql(self, conn, target: Optional[str]) -> Dict[tuple, tuple]:
+        states: Dict[tuple, tuple] = {}
+        probes: Dict[tuple, Optional[tuple]] = {}
+
+        def probe(name, charset):
+            if (name, charset) not in probes:
+                probes[(name, charset)] = self._probe_mysql_collation(conn, name, charset)
+            return probes[(name, charset)]
+
+        target_behavior = probe(target, "utf8mb4") if target else None
+        locked = False
+        if target and target_behavior and target_behavior[0]:
+            locked = bool(conn.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": _MYSQL_COLLATION_UPGRADE_LOCK}).first()[0])
+            if locked:
+                conn.execute(text(f"SET SESSION lock_wait_timeout = {_LOCK_WAIT_SECONDS}"))
+            else:
+                logger.info("Another instance is converting the key collations; not converting here")
+        try:
+            for table, column, length in KEY_COLUMNS:
+                row = conn.execute(text(
+                    "SELECT CHARACTER_SET_NAME, COLLATION_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
+                ), {"t": table, "c": column}).first()
+                if row is None:
+                    continue
+                charset, collation, nullable = row[0], row[1], row[2]
+                current = probe(collation, charset) or (False, True)
+                better = locked and (not current[0] or (current[1] and not target_behavior[1]))
+                if better and charset != "utf8mb4":
+                    logger.warning(f"{table}.{column} is {charset} ({collation}), not utf8mb4: left as it is "
+                                   "(converting the charset could re-encode stored bytes)")
+                    better = False
+                if better:
+                    null = "NULL" if nullable == "YES" else "NOT NULL"
+                    ok = self._alter(conn, table, column,
+                                     f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` VARCHAR({length}) "
+                                     f"CHARACTER SET utf8mb4 COLLATE {target} {null}")
+                    if ok:
+                        current = target_behavior
+                states[(table, column)] = current
+        finally:
+            if locked:
+                conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": _MYSQL_COLLATION_UPGRADE_LOCK})
+        return states
+
+    def _upgrade_postgres(self, conn) -> Dict[tuple, tuple]:
+        states: Dict[tuple, tuple] = {}
+        locked = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _PG_COLLATION_UPGRADE_LOCK}).first()[0])
+        if locked:
+            conn.execute(text(f"SET lock_timeout = '{_LOCK_WAIT_SECONDS}s'"))
+        else:
+            logger.info("Another instance is converting the key collations; not converting here")
+        try:
+            for table, column, length in KEY_COLUMNS:
+                # A deterministic collation (every built-in or libc one) already compares exactly:
+                # equal means byte-equal. Only a nondeterministic ICU collation folds. PostgreSQL
+                # never compares VARCHAR space-padded.
+                row = conn.execute(text(
+                    "SELECT co.collisdeterministic FROM pg_attribute a "
+                    "JOIN pg_collation co ON co.oid = a.attcollation "
+                    "WHERE a.attrelid = to_regclass(:t) AND a.attname = :c"
+                ), {"t": table, "c": column}).first()
+                if row is None:
+                    continue
+                exact = bool(row[0])
+                if not exact and locked:
+                    exact = self._alter(conn, table, column,
+                                        f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE VARCHAR({length}) COLLATE "C"')
+                states[(table, column)] = (exact, False)
+        finally:
+            if locked:
+                conn.execute(text("RESET lock_timeout"))
+                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_COLLATION_UPGRADE_LOCK})
+        return states
+
+    def _upgrade_cubrid(self, conn, target: Optional[str]) -> Dict[tuple, tuple]:
+        # CUBRID has no advisory lock: two instances starting together may both convert a column
+        # (the second ALTER is a no-op re-run); each column is re-read right before its ALTER.
+        # Waits are bounded where the server allows it (best effort).
+        try:
+            conn.execute(text(f"SET SYSTEM PARAMETERS 'lock_timeout={_LOCK_WAIT_SECONDS}'"))
+        except Exception:
+            pass
+        states: Dict[tuple, tuple] = {}
+
+        def read(table):
+            rows = conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall()
+            return {r[0]: (r[2], r[3]) for r in rows}  # Field, Type, Collation, Null, ...
+
+        for table, column, length in KEY_COLUMNS:
+            info = read(table).get(column)
+            if info is None:
+                continue
+            current = self._cubrid_behavior(conn, info[0])
+            if not current[0] and target:
+                info = read(table).get(column)  # re-check right before converting
+                current = self._cubrid_behavior(conn, info[0]) if info else current
+                if info and not current[0]:
                     null = "" if info[1] == "YES" else " NOT NULL"
-                    ddl = f'ALTER TABLE "{table}" MODIFY "{column}" VARCHAR({PATH_LENGTH}) COLLATE {target}{null}'
-                started = time.monotonic()
-                logger.info(f"Converting {table}.{column} to the exact path collation ({target or 'C'})")
-                conn.execute(text(ddl))
-                logger.info(f"Converted {table}.{column} in {time.monotonic() - started:.1f}s")
-            except Exception as e:  # the other columns still go; startup goes on
-                logger.error(f"Could not convert {table}.{column} to the exact path collation: {e}")
+                    if self._alter(conn, table, column,
+                                   f'ALTER TABLE "{table}" MODIFY "{column}" VARCHAR({length}) COLLATE {target}{null}'):
+                        current = self._cubrid_behavior(conn, target)
+            states[(table, column)] = current
+        return states
+
+    @staticmethod
+    def _cubrid_behavior(conn, collation: Optional[str]) -> tuple:
+        """(exact, pads) under a CUBRID collation, asked of the database where it answers; else by
+        the collation family (*_bin is exact and, for VARCHAR, compares space-padded)."""
+        if collation and _COLLATION_NAME.match(collation):
+            try:
+                row = conn.execute(text(
+                    f"SELECT CASE WHEN 'A' = 'a' COLLATE {collation} THEN 1 ELSE 0 END AS ci, "
+                    f"CASE WHEN 'a' = 'a ' COLLATE {collation} THEN 1 ELSE 0 END AS pad, "
+                    f"CASE WHEN 'e' = '\u00e9' COLLATE {collation} THEN 1 ELSE 0 END AS ai FROM db_root"
+                )).first()
+                if row is not None:
+                    return (not row[0] and not row[2]), bool(row[1])
+            except Exception:
+                pass
+        exact = bool(collation) and collation.endswith("_bin")
+        return exact, True
 
     def _path_type(self, length: int = PATH_LENGTH):
+        return self._key_type(length)
+
+    def _key_type(self, length: int):
         return (String(length)
                 .with_variant(mysql_types.VARCHAR(length, charset="utf8mb4", collation=self._mysql_path_collation), "mysql", "mariadb")
                 .with_variant(pg_types.VARCHAR(length, collation="C"), "postgresql")
@@ -540,8 +724,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     def _define_tables(self):
         self._file_metadata = Table("file_metadata", self._meta,
-            Column("owner_username", String(100), primary_key=True),
-            Column("vault_id", String(255), primary_key=True),
+            Column("owner_username", self._key_type(OWNER_LENGTH), primary_key=True),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), primary_key=True),
             Column("path", self._path_type(), primary_key=True),
             Column("modified_at_ms", BigInteger, nullable=False),
             Column("size_bytes", BigInteger, nullable=False),
@@ -551,8 +735,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
         self._file_history = Table("file_history", self._meta,
             Column("history_id", Integer, primary_key=True, autoincrement=True),
-            Column("owner_username", String(100), nullable=False, default=""),
-            Column("vault_id", String(255), nullable=False),
+            Column("owner_username", self._key_type(OWNER_LENGTH), nullable=False, default=""),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), nullable=False),
             Column("path", self._path_type(), nullable=False),
             Column("modified_at_ms", BigInteger, nullable=False),
             Column("size_bytes", BigInteger, nullable=False),
@@ -576,8 +760,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # up writing to it.
         self._vault_change_log = Table("vault_change_log", self._meta,
             Column("change_id", Integer, primary_key=True, autoincrement=True),
-            Column("owner_username", String(100), nullable=False),
-            Column("vault_id", String(255), nullable=False),
+            Column("owner_username", self._key_type(OWNER_LENGTH), nullable=False),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), nullable=False),
             Column("path", self._path_type(), nullable=False),
             Column("content_hash", String(64), nullable=False),
             Column("size_bytes", BigInteger, nullable=False),
@@ -593,8 +777,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                                           self._vault_change_log.c.change_id)
 
         self._published_files = Table("published_files", self._meta,
-            Column("owner_username", String(100), primary_key=True),
-            Column("vault_id", String(255), primary_key=True),
+            Column("owner_username", self._key_type(OWNER_LENGTH), primary_key=True),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), primary_key=True),
             Column("path", self._path_type(), primary_key=True),
             Column("content_hash", String(64), nullable=False),
             # permalink: mirrors real Obsidian Publish's frontmatter `permalink` override (see
@@ -658,8 +842,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # per-vault choice with no way to derive "should this vault run this plugin at all"
         # from request context the way a resolver's actual target vault can be.
         self._plugin_enablement = Table("plugin_enablement", self._meta,
-            Column("owner_username", String(100), primary_key=True),
-            Column("vault_id", String(255), primary_key=True),
+            Column("owner_username", self._key_type(OWNER_LENGTH), primary_key=True),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), primary_key=True),
             Column("plugin_id", String(255), primary_key=True),
             Column("enabled_at_ms", BigInteger, nullable=False),
         )
@@ -678,8 +862,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # reason -- a plugin's config for one vault has nothing to do with a different vault the
         # same owner happens to have.
         self._plugin_config = Table("plugin_config", self._meta,
-            Column("owner_username", String(100), primary_key=True),
-            Column("vault_id", String(255), primary_key=True),
+            Column("owner_username", self._key_type(OWNER_LENGTH), primary_key=True),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), primary_key=True),
             Column("plugin_id", String(255), primary_key=True),
             Column("entry_id", String(255), primary_key=True),
             Column("config_blob", Text, nullable=False),
@@ -699,8 +883,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         self._vault_shares = Table("vault_shares", self._meta,
             Column("id", Integer, primary_key=True, autoincrement=True),
             Column("uid", String(36), nullable=False),
-            Column("owner_username", String(100), nullable=False),
-            Column("vault_id", String(255), nullable=False),
+            Column("owner_username", self._key_type(OWNER_LENGTH), nullable=False),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), nullable=False),
             Column("email", String(255), nullable=False),
             Column("accepted", Boolean, nullable=False, default=False),
             Column("created_at_ms", BigInteger, nullable=False),
@@ -719,8 +903,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # case-insensitive. A brand-new table (unlike published_files' bolted-on columns), so no
         # ALTER-TABLE backfill is needed -- create_all() below handles it.
         self._published_file_aliases = Table("published_file_aliases", self._meta,
-            Column("owner_username", String(100), primary_key=True),
-            Column("vault_id", String(255), primary_key=True),
+            Column("owner_username", self._key_type(OWNER_LENGTH), primary_key=True),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), primary_key=True),
             Column("alias_path", self._path_type(), primary_key=True),
             Column("path", self._path_type(), nullable=False),
         )
@@ -734,8 +918,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # enforcement, this is a safety net. New table, no ALTER-TABLE backfill needed.
         self._custom_domains = Table("custom_domains", self._meta,
             Column("hostname", String(255), primary_key=True),
-            Column("owner_username", String(100), nullable=False),
-            Column("vault_id", String(255), nullable=False),
+            Column("owner_username", self._key_type(OWNER_LENGTH), nullable=False),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), nullable=False),
             Column("redirect_to_custom_domain", Boolean, nullable=False, default=False),
             Column("updated_at_ms", BigInteger, nullable=False),
         )
