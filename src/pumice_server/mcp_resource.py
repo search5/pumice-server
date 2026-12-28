@@ -16,6 +16,7 @@ import importlib.metadata
 import json
 import logging
 import os
+import stat as stat_module
 import secrets
 import shutil
 import time
@@ -316,16 +317,24 @@ class McpResource(Resource):
                                                refuse_trailing_space=self._pads, changing=True)
         backup_file_path = None
         try:
-            os.stat(full_path)
-            present = True
+            st = os.stat(full_path)
         except (FileNotFoundError, NotADirectoryError):
-            present = False
+            st = None
         except OSError as e:
             # Can't tell: never a tombstone without the backup and the remove (as sync deletes).
             raise ToolError(f"Can't read '{path}' right now ({e}); not deleted")
-        if present:
+        if st is not None:
+            if not stat_module.S_ISREG(st.st_mode):
+                raise ToolError(f"'{path}' is not a note file; not deleted")
             backup_file_path = self._backup_vault_file(owner_username, vault_id, full_path)
-            os.remove(full_path)
+            try:
+                os.remove(full_path)
+            except OSError as e:
+                try:
+                    os.remove(backup_file_path)  # still there: no version to record
+                except OSError:
+                    pass
+                raise ToolError(f"Could not delete '{path}' ({e})")
         return {"backup_file_path": backup_file_path, "deleted_at_ms": int(time.time() * 1000)}
 
     def _move_vault_file(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> dict:

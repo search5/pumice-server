@@ -398,8 +398,8 @@ class MetadataRepository(ABC):
     def get_total_size_bytes(self, owner_username: str) -> int:
         pass
 
-    def owner_vault_ids(self, owner_username: str) -> list:
-        """Every vault id the owner has rows for (none known by default)."""
+    def all_vault_keys(self) -> list:
+        """Every (owner, vault id) with rows (none known by default)."""
         return []
 
     @abstractmethod
@@ -1746,14 +1746,13 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ).scalar()
             return int(total) if total is not None else 0
 
-    def owner_vault_ids(self, owner_username: str) -> list:
-        """Every vault id the owner has rows for (file_metadata)."""
+    def all_vault_keys(self) -> list:
+        """Every (owner, vault id) with rows in file_metadata."""
         with self.engine.connect() as conn:
             rows = conn.execute(
-                select(self._file_metadata.c.vault_id).where(
-                    self._file_metadata.c.owner_username == owner_username).distinct()
+                select(self._file_metadata.c.owner_username, self._file_metadata.c.vault_id).distinct()
             ).fetchall()
-        return [self._dec(r[0]) for r in rows]
+        return [(self._dec(r[0]), self._dec(r[1])) for r in rows]
 
     def purge_vault(self, owner_username: str, vault_id: str) -> list:
         """Deletes every file_metadata/file_history row for (owner, vault) and returns the

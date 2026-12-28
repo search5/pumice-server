@@ -589,3 +589,64 @@ def test_a_non_string_device_name_is_stored_as_text():
                   content_hash="h", backup_file_path="/b", device_name=12345, user_name=None)
     [row] = r.get_history("alice", "v", "a.md")
     assert row["device_name"] == "12345" and row["user_name"] == ""
+
+
+# Round 47 ─────────────────────────────────────────────────────────────────────────────────────
+
+def _purge_with_folded_disk(tmp_path, monkeypatch, r, servicer):
+    import unicodedata
+    real_samefile = os.path.samefile
+
+    def fold(p):
+        return unicodedata.normalize("NFC", p).casefold()
+
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: fold(a) == fold(b) or real_samefile(a, b))
+    return asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
+
+
+def test_a_vault_of_another_owner_sharing_the_folder_isnt_purged(tmp_path, monkeypatch):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    meta = {"path": "x.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("Alice", "vault1", "x.md", meta)
+    assert _purge_with_folded_disk(tmp_path, monkeypatch, r, servicer).ok is False
+    assert note.exists()
+
+
+def test_a_vault_named_in_another_normalization_isnt_purged(tmp_path, monkeypatch):
+    import unicodedata
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    nfc = unicodedata.normalize("NFC", "Café")
+    nfd = unicodedata.normalize("NFD", "Café")
+    (tmp_path / "vaults" / "alice" / nfc).mkdir()
+    meta = {"path": "x.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", nfd, "x.md", meta)
+    import unicodedata as u
+    real_samefile = os.path.samefile
+    monkeypatch.setattr(os.path, "samefile",
+                        lambda a, b: u.normalize("NFC", a).casefold() == u.normalize("NFC", b).casefold() or real_samefile(a, b))
+    assert servicer._same_folder_vault("alice", nfc) == f"alice/{nfd}"
+
+
+def test_mcp_delete_whose_remove_fails_leaves_no_backup(tmp_path, monkeypatch):
+    import pytest
+    from pumice_server.mcp_resource import McpResource
+    from pumice_server.mcp_tools import ToolError
+    (tmp_path / "vaults" / "alice" / "v").mkdir(parents=True)
+    note = tmp_path / "vaults" / "alice" / "v" / "a.md"
+    note.write_text("x")
+    res = McpResource(_repo(), str(tmp_path))
+    real_remove = os.remove
+
+    def remove(p, *a, **k):
+        if str(p) == str(note):
+            raise PermissionError("read-only")
+        return real_remove(p, *a, **k)
+
+    monkeypatch.setattr(os, "remove", remove)
+    with pytest.raises(ToolError):
+        res._delete_vault_file("alice", "v", "a.md")
+    monkeypatch.setattr(os, "remove", real_remove)
+    assert note.exists()
+    assert not list((tmp_path / "history").rglob("*.bak"))
