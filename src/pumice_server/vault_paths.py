@@ -35,6 +35,22 @@ def is_reserved_owner_name(name: str) -> bool:
     return name.casefold() == SHARED_TEMP_DIR
 
 
+def resolve_vault_dir(vaults_root: str, owner_username: str, vault_id: str) -> str:
+    """The absolute folder of one owner's vault under vaults_root (data_dir/vaults). ValueError
+    for a reserved owner name, a vault id that isn't one plain folder name, or a result that isn't
+    a proper subfolder of the owner's folder -- a path-component check, not a string prefix
+    (".../alice" is a prefix of ".../alice2"). The one rule every vault-path helper uses."""
+    if is_reserved_owner_name(owner_username):
+        raise ValueError("Invalid owner")
+    if not is_plain_vault_id(vault_id):
+        raise ValueError("Invalid vault ID")
+    owner_dir = os.path.abspath(os.path.join(vaults_root, owner_username))
+    vault_path = os.path.abspath(os.path.join(owner_dir, vault_id))
+    if vault_path == owner_dir or os.path.commonpath([owner_dir, vault_path]) != owner_dir:
+        raise ValueError("Invalid vault ID")
+    return vault_path
+
+
 def safe_rel_path(path: str) -> Optional[str]:
     """The normalized vault-relative file path, or None for one that's empty, absolute, the vault
     root itself, or escapes it with ".." (see writable_target for the temp folders). "/" is the

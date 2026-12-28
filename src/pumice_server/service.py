@@ -42,7 +42,7 @@ MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
 
 
-from .vault_paths import is_plain_vault_id, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
+from .vault_paths import resolve_vault_dir, is_plain_vault_id, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
 TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
@@ -145,19 +145,9 @@ class SyncServiceServicer:
         return owner_hint if owner_hint else device["username"]
 
     def _get_vault_path(self, owner_username: str, vault_id: str) -> str:
-        # The shared temp dir's name, directly under vaults/, is never an owner's folder.
-        if is_reserved_owner_name(owner_username):
-            raise ValueError("Invalid owner")
-        # One plain folder under the owner's: not ".", "..", a separator, or empty (which would name
-        # the owner's folder itself, or reach another owner's vaults).
-        if not is_plain_vault_id(vault_id):
-            raise ValueError("Invalid vault ID")
-        owner_dir = os.path.abspath(os.path.join(self.vaults_dir, owner_username))
-        vault_path = os.path.abspath(os.path.join(owner_dir, vault_id))
-        # A path-component check, not a string prefix (".../alice" is a prefix of ".../alice2").
-        if vault_path == owner_dir or os.path.commonpath([owner_dir, vault_path]) != owner_dir:
-            raise ValueError("Invalid vault ID")
-        return vault_path
+        # One plain folder under the owner's (see vault_paths.resolve_vault_dir): not ".", "..", a
+        # separator, or empty, never the shared temp dir's name as an owner.
+        return resolve_vault_dir(self.vaults_dir, owner_username, vault_id)
 
     def _scan_and_merge(self, vault_path: str, owner_username: str, vault_id: str, recorded: Optional[list] = None,
                         cursor: Optional[dict] = None) -> dict:
@@ -1311,10 +1301,15 @@ class SyncServiceServicer:
 
             # 2. Set the restore target path
             target_path = request.path if request.path else row["path"]
-            # The metadata key is the normalized path ("./a.md", "dir//a.md" -> one file); a ".."
-            # that escapes the vault is still refused below.
-            target_path = posixpath.normpath(target_path.replace("\\", "/"))
-            if target_path in (".", "") or not writable_target(self._get_vault_path(owner_username, request.vault_id), target_path):
+            # The metadata key is the normalized path ("./a.md", "dir//a.md" -> one file), by the rule
+            # uploads use: "/" is the only separator (a backslash is part of a POSIX file name), and
+            # an absolute path, "." or a ".." escape is refused.
+            safe_target = _safe_rel_path(target_path)
+            if safe_target is None:
+                # Absolute, ".", or escaping with "..".
+                return wire_types.RestoreHistoryResponse(ok=False, error="Invalid target path (escape attempt)")
+            target_path = safe_target
+            if not writable_target(self._get_vault_path(owner_username, request.vault_id), target_path):
                 return wire_types.RestoreHistoryResponse(ok=False, error="Invalid target path")
 
             # 3. Locate the file on the server's physical storage
