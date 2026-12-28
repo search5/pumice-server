@@ -346,7 +346,9 @@ class SyncServiceServicer:
                     if known is not None:
                         current_files[file_rel] = _meta_fields(known)
             for path, known in metadata_files.items():
-                if path not in current_files and _scan_excluded(path):
+                # Still on disk: kept as known. Gone: the ordinary missing-file tombstone below.
+                if (path not in current_files and _scan_excluded(path)
+                        and os.path.lexists(os.path.join(vault_path, path))):
                     current_files[path] = _meta_fields(known)
             for folder in unlisted:
                 if not folder:
@@ -1484,13 +1486,15 @@ class SyncServiceServicer:
                                     os.remove(backup_path)
                             except Exception as backup_err:
                                 logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
-                        if os.path.exists(vault_path):
-                            shutil.rmtree(vault_path)
-                        # Every bookmarks/community-plugins version kept as a merge base: the
-                        # vault's data too.
-                        merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
-                        if os.path.isdir(merge_bases):
-                            shutil.rmtree(merge_bases)
+                        try:
+                            if os.path.exists(vault_path):
+                                shutil.rmtree(vault_path)
+                        finally:
+                            # Every bookmarks/community-plugins version kept as a merge base: the
+                            # vault's data too, removed even if the folder above wasn't fully.
+                            merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
+                            if os.path.isdir(merge_bases):
+                                shutil.rmtree(merge_bases, ignore_errors=True)
                     finally:
                         # Once it's done (or failed half way): a walk that began meanwhile saw the
                         # old count, so its save re-checks the files it found.
