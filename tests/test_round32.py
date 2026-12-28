@@ -366,3 +366,36 @@ def test_only_a_real_true_is_deleted_and_a_path_is_a_string():
     assert _file_meta_from_dict({"path": "a.md", "isDeleted": "false"}).is_deleted is False
     assert _file_meta_from_dict({"path": "a.md", "isDeleted": True}).is_deleted is True
     assert _file_meta_from_dict({"path": ["a"]}).path == ""
+
+
+# Round 42 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_backup_copy_cut_short_is_removed_by_the_backup_itself(tmp_path, monkeypatch):
+    import shutil
+    import pytest
+    import pumice_server.service as service_mod
+    src = tmp_path / "a.md"
+    src.write_text("content")
+    dst = tmp_path / "a.bak"
+    monkeypatch.setattr(os, "link", lambda *a: (_ for _ in ()).throw(OSError("cross-device")))
+
+    def half_copy(s, d, *a, **k):
+        open(d, "wb").write(b"c")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shutil, "copy2", half_copy)
+    with pytest.raises(OSError):
+        service_mod._backup_file(str(src), str(dst))
+    assert not dst.exists()
+
+
+def test_a_merge_base_is_only_ever_a_content_hash(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    base_dir = servicer._merge_base_dir("alice", "vault1", ".obsidian/bookmarks.json")
+    os.makedirs(base_dir)
+    open(os.path.join(base_dir, "h0.abcd.part"), "wb").write(b"cut")
+    assert servicer._load_merge_base("alice", "vault1", ".obsidian/bookmarks.json", "h0.abcd.part") is None
+    good = "a" * 64
+    open(os.path.join(base_dir, good), "wb").write(b"{}")
+    assert servicer._load_merge_base("alice", "vault1", ".obsidian/bookmarks.json", good) == b"{}"

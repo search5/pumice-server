@@ -35,11 +35,23 @@ def _backup_file(src_path: str, dst_path: str) -> None:
     # shutil.copy2 for backups. It's safe here because the vault write path never edits a file
     # in place — it always writes to a temp file and os.rename()s it in, so the old inode (and
     # anything hard-linked to it) is left untouched. Falls back to an actual copy when hard
-    # links aren't available (e.g. history dir on a different filesystem).
+    # links aren't available (e.g. history dir on a different filesystem). A copy that fails part
+    # way is removed: no row would ever point at it.
     try:
         os.link(src_path, dst_path)
     except OSError:
+        _copy_whole(src_path, dst_path)
+
+
+def _copy_whole(src_path: str, dst_path: str) -> None:
+    try:
         shutil.copy2(src_path, dst_path)
+    except BaseException:
+        try:
+            os.remove(dst_path)
+        except OSError:
+            pass
+        raise
 
 MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
@@ -48,7 +60,8 @@ DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes 
 from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, FALLBACK_TEMP_PREFIX, in_server_temp_dir, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
-TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
+TEMP_MAX_AGE_SECONDS = 3600
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # same as main.py's clean_temp_files
 
 
 def _to_vault_key(os_rel_path: str) -> str:
@@ -974,7 +987,8 @@ class SyncServiceServicer:
 
     def _load_merge_base(self, owner_username: str, vault_id: str, rel_path: str,
                          base_hash: str) -> Optional[bytes]:
-        if not base_hash or base_hash == "0" or "/" in base_hash or ".." in base_hash:
+        # A content hash (sha256 hex) and nothing else: never a path, or a ".part" being written.
+        if not isinstance(base_hash, str) or not _SHA256_HEX.fullmatch(base_hash):
             return None
         try:
             with open(os.path.join(self._merge_base_dir(owner_username, vault_id, rel_path), base_hash), "rb") as f:
