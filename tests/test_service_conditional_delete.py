@@ -1364,35 +1364,6 @@ def test_an_mcp_write_retries_inside_the_destination_when_the_rename_crosses_mou
     assert _no_fallback_dirs_left(note.parent)
 
 
-def test_on_a_folding_collation_two_disk_spellings_of_one_key_keep_the_recorded_one(tmp_path, repo, caplog):
-    # MySQL/MariaDB's default collations hold "Note.md" and "note.md" (or "a.md " and "a.md") as
-    # one key; a case-sensitive server disk can still have both.
-    servicer, note, _ = setup_vault(tmp_path, repo)  # note.md recorded
-    from pumice_server.repository import make_path_key
-    repo._path_key = make_path_key(True, False, True)  # as probed on a MySQL *_ci PAD SPACE collation
-    (note.parent / "NOTE.md").write_text("another spelling")
-    if not (note.parent / "note.md").exists() or (note.parent / "NOTE.md").samefile(note):
-        pytest.skip("case-insensitive disk: both names are one file here")
-    before_changes = len(repo.get_changes_since("alice", "vault1", 0))
-    with caplog.at_level("WARNING"):
-        for _ in range(2):
-            merged = servicer._scan_and_merge(str(note.parent), "alice", "vault1")
-    assert "note.md" in merged and "NOTE.md" not in merged
-    assert repo.get_history("alice", "vault1", "NOTE.md") == []
-    assert len(repo.get_changes_since("alice", "vault1", 0)) == before_changes
-    assert len([r for r in caplog.records if "NOTE.md" in r.getMessage()]) == 2  # once per scan
-
-
-def test_the_folding_rule_also_ignores_trailing_spaces(tmp_path, repo):
-    servicer, note, _ = setup_vault(tmp_path, repo)
-    servicer._scan_and_merge  # (note.md recorded)
-    from pumice_server.repository import make_path_key
-    repo._path_key = make_path_key(True, False, True)  # as probed on a MySQL *_ci PAD SPACE collation
-    (note.parent / "note.md ").write_text("pad space spelling")
-    merged = servicer._scan_and_merge(str(note.parent), "alice", "vault1")
-    assert "note.md" in merged and "note.md " not in merged
-
-
 def test_without_a_folding_collation_both_spellings_are_files(tmp_path, repo):
     servicer, note, _ = setup_vault(tmp_path, repo)
     (note.parent / "note.md ").write_text("a different file")

@@ -466,10 +466,7 @@ def _rename_note_unlocked(
         raise ToolError(f"No note found at '{old_path}' in this vault")
 
     existing_at_new_path = repository.load_one(owner_username, vault_id, new_path)
-    # A database that holds both spellings as one key finds the note itself at a case-only new
-    # name: that's not another note in the way.
-    same_note = old_path.casefold() == new_path.casefold() and existing_at_new_path is not None and existing_at_new_path.get("path") == old_meta.get("path")
-    if existing_at_new_path is not None and not existing_at_new_path.get("is_deleted") and not same_note:
+    if existing_at_new_path is not None and not existing_at_new_path.get("is_deleted"):
         raise ToolError(f"'{new_path}' already exists in this vault -- rename_note refuses to overwrite it")
 
     move_result = move_file(owner_username, vault_id, old_path, new_path)
@@ -478,10 +475,6 @@ def _rename_note_unlocked(
     # nothing: a moved row without its journal rows would be invisible to clients catching up).
     with repository.batch() as batch:
         batch.migrate_history_on_rename(owner_username, vault_id, old_path, new_path)
-        # A database that holds both spellings as one key (MySQL's default *_ci collation) still
-        # finds the moved row at old_path after a case-only rename: a tombstone there would be the
-        # moved note's own row.
-        one_key = old_path.casefold() == new_path.casefold() and batch.load_one(owner_username, vault_id, old_path) is not None
         now_ms = int(time.time() * 1000)
         # One dict for the stored tombstone and its journal row.
         old_tombstone = {"path": old_path, "modified_at_ms": now_ms, "size_bytes": 0, "content_hash": "", "is_deleted": True}
@@ -491,10 +484,8 @@ def _rename_note_unlocked(
         # the download (and the client never deletes a non-indexed note path through the adapter).
         # The journal: delete(old_path) + create(new_path), matching
         # #14_옵시디언싱크_정렬_구현계획.md's journal design for renames.
-        # On a database holding both spellings as one key, the stored row is the moved note's own:
-        # only the journal says the old spelling is gone (case-sensitive devices drop it).
-        if not one_key:
-            batch.save_one(owner_username, vault_id, old_path, old_tombstone)
+        # (Path keys compare exactly in the database, so the old spelling is its own row.)
+        batch.save_one(owner_username, vault_id, old_path, old_tombstone)
         batch.record_change(owner_username, vault_id, old_path, old_tombstone)
         batch.record_change(owner_username, vault_id, new_path, {
             "path": new_path,
@@ -520,6 +511,13 @@ def _rename_note_unlocked(
         )
 
     return {"old_path": old_path, "new_path": new_path}
+
+
+def _check_storable(repository, path: str) -> None:
+    # Where the database's exact collation still compares space-padded, a path ending in a space
+    # would share a key with the one without it (see repository.pads_trailing_spaces).
+    if getattr(repository, "pads_trailing_spaces", False) is True and path.endswith(" "):
+        raise ToolError(f"Invalid path: '{path}' ends in a space, which this server's database can't tell apart")
 
 
 def _checked_path(path: str) -> str:
@@ -559,6 +557,7 @@ def prepare_note_write(repository, owner_username: str, vault_id: str, path: str
     """write_note's first phase: checks the path and encodes the content (the KDF, the
     encrypted-vault sampling) -- reads only, no lock (and, from mcp_resource, no vault slot)."""
     path = _checked_path(path)
+    _check_storable(repository, path)
     raw, encrypted = _encode_note(repository, owner_username, vault_id, content, read_file, e2ee_password, sample_size)
     return {"path": path, "raw": raw, "encrypted": encrypted}
 
@@ -578,5 +577,6 @@ def delete_note(repository, owner_username: str, vault_id: str, path: str, *args
 
 def rename_note(repository, owner_username: str, vault_id: str, old_path: str, new_path: str, *args, **kwargs) -> dict:
     old_path, new_path = _checked_path(old_path), _checked_path(new_path)
+    _check_storable(repository, new_path)
     with path_locks.path_lock(owner_username, vault_id, old_path, new_path):
         return _rename_note_unlocked(repository, owner_username, vault_id, old_path, new_path, *args, **kwargs)

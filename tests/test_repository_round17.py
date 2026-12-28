@@ -166,36 +166,3 @@ def test_latest_change_ids_take_one_grouped_query_for_many_paths(repo):
     assert len(seen) == 1
 
 
-def test_a_spelling_the_database_hands_back_differently_falls_back_to_per_path_lookups(repo):
-    repo.record_change("alice", "v", "café.md", dict(TOMB, path="café.md"))
-    real = repo._grouped_latest_rows
-
-    def folded(*args):
-        rows = real(*args)
-        return {"cafe.md" if p == "café.md" else p: v for p, v in rows.items()}  # an accent-insensitive collation
-
-    repo._grouped_latest_rows = folded
-    looked_up = []
-    real_one = repo._latest_change_id_for
-
-    def one(conn, owner, vault, p):
-        looked_up.append(p)
-        return real_one(conn, owner, vault, p)
-
-    repo._latest_change_id_for = one
-    out = repo.get_paths_latest_change_ids("alice", "v", ["café.md", "other.md"])
-    assert "café.md" in out
-    assert "café.md" in looked_up
-
-
-def test_on_a_folding_collation_unmatched_paths_are_placed_by_key_not_looked_up_one_by_one(repo):
-    from pumice_server.repository import make_path_key
-    repo._path_key = make_path_key(True, False, True)  # as probed on a MySQL *_ci collation
-    repo.record_change("alice", "v", "a.md", dict(TOMB, path="a.md"))
-    looked_up = []
-    real_one = repo._latest_change_id_for
-    repo._latest_change_id_for = lambda conn, o, v, p: (looked_up.append(p), real_one(conn, o, v, p))[1]
-    out = repo.get_paths_latest_change_ids("alice", "v", ["a.md", "b.md"])
-    assert looked_up == [] and "a.md" in out and "b.md" not in out
-
-

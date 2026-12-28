@@ -83,6 +83,12 @@ def _stored_fields(meta: Optional[dict]):
     return (meta["modified_at_ms"], meta["size_bytes"], meta["content_hash"], bool(meta["is_deleted"]))
 
 
+def _storable_path(repository, rel_path: str) -> bool:
+    # Where the database's exact collation still compares space-padded ('a.md' = 'a.md '), a path
+    # ending in a space would share a key with the one without it: refused, never stored.
+    return not (getattr(repository, "pads_trailing_spaces", False) and rel_path.endswith(" "))
+
+
 def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
     # The five FileMeta fields -- load_all() returns whole DB rows.
     if meta is None:
@@ -218,13 +224,6 @@ class SyncServiceServicer:
             # written in the locked save, in one commit. A folder that can't be listed is noted:
             # what's known under it isn't gone, only unreadable right now.
             unlisted: list = []
-            # Where the database compares path keys loosely (repository.path_key: case, accents,
-            # trailing spaces -- the column's collation on MySQL/MariaDB), spellings with one key
-            # are one metadata row. Every disk spelling is listed first; per key one is kept: the
-            # recorded spelling if it's on disk, else the first (a case-only rename made outside
-            # sync: _merge_and_save renames the row rather than tombstoning it), the others
-            # skipped -- no hash, no backup, no history or journal row, scan after scan.
-            fold = getattr(self.repository, "path_key", None)
             entries: list = []
             for root, dirs, files in os.walk(vault_path, onerror=lambda err: unlisted.append(err.filename)):
                 # Re-checked on entering: a fallback temp dir can have been unmarked (and empty)
@@ -262,32 +261,11 @@ class SyncServiceServicer:
                         file_rel == ".obsidian/workspace-mobile.json" or
                         file.startswith("._")):
                         continue
+                    if not _storable_path(self.repository, file_rel):
+                        logger.warning(f"Skipping {file_rel!r}: a path ending in a space can't be told apart "
+                                       f"from the one without it in this database")
+                        continue
                     entries.append((file_rel, os.path.join(root, file)))
-
-            # disk spelling -> the recorded spelling of its key (when they differ)
-            recorded_for: dict = {}
-            if fold:
-                recorded_by_key: dict = {}
-                for p, m in metadata_files.items():
-                    k = fold(p)
-                    # A live row wins over a tombstone of the same key.
-                    if k not in recorded_by_key or (metadata_files[recorded_by_key[k]].get("is_deleted") and not m.get("is_deleted")):
-                        recorded_by_key[k] = p
-                spellings_by_key: dict = {}
-                for file_rel, full_path in entries:
-                    spellings_by_key.setdefault(fold(file_rel), []).append((file_rel, full_path))
-                kept = []
-                for k, group in spellings_by_key.items():
-                    recorded = recorded_by_key.get(k)
-                    winner = next((e for e in group if e[0] == recorded), group[0])
-                    for other in group:
-                        if other is not winner:
-                            logger.warning(f"Skipping {other[0]}: the database holds it as the same path as {winner[0]} "
-                                           f"(its collation)")
-                    if recorded is not None and recorded != winner[0]:
-                        recorded_for[winner[0]] = recorded
-                    kept.append(winner)
-                entries = kept
 
             for file_rel, full_path in entries:
                 try:
@@ -295,7 +273,7 @@ class SyncServiceServicer:
                     mtime_ms = int(stat.st_mtime * 1000)
                     size = stat.st_size
 
-                    existing = metadata_files.get(file_rel) or metadata_files.get(recorded_for.get(file_rel, ""))
+                    existing = metadata_files.get(file_rel)
                     if (existing and
                         not existing.get("is_deleted") and
                         existing.get("modified_at_ms") == mtime_ms and
@@ -392,27 +370,7 @@ class SyncServiceServicer:
         for path, meta in current_files.items():
             merged_files[path] = meta
 
-        # Where the database holds spellings with one key as one row (repository.path_key), a
-        # recorded spelling whose key is on disk under another spelling was renamed outside sync
-        # (a case-only rename): its row and history move to the disk spelling -- never a tombstone
-        # (on that database it would be the same row as the file's) -- and the old spelling is
-        # journaled deleted, so case-sensitive devices drop it.
-        fold = getattr(self.repository, "path_key", None)
-        renamed: dict = {}
-        if fold:
-            current_by_key = {fold(p): p for p in current_files}
-            for path, old_meta in metadata_files.items():
-                if path in current_files:
-                    continue
-                new_path = current_by_key.get(fold(path))
-                if new_path is not None and new_path not in metadata_files:
-                    renamed[path] = (new_path, old_meta)
-
         for path, old_meta in metadata_files.items():
-            if path in renamed:
-                continue
-            if fold and path not in current_files and fold(path) in {fold(p) for p in current_files}:
-                continue  # one key with a file on disk: never a tombstone over it
             if path not in current_files:
                 if not old_meta.get("is_deleted"):
                     # Missing from the actual directory but not marked deleted in metadata -> treat as newly deleted
@@ -458,21 +416,11 @@ class SyncServiceServicer:
         # rewriting every file of the vault on each no-op poll would hold the lock for nothing.
         stale = {path: meta for path, meta in merged_files.items()
                  if _stored_fields(metadata_files.get(path)) != _stored_fields(meta)}
-        renamed_away = {}
-        for old_path, (new_path, old_meta) in renamed.items():
-            if not old_meta.get("is_deleted"):
-                renamed_away[old_path] = {"path": old_path, "modified_at_ms": int(time.time() * 1000), "size_bytes": 0,
-                                          "content_hash": "", "is_deleted": True}
         with self.repository.batch() as batch:
-            for old_path, (new_path, _old) in renamed.items():
-                batch.migrate_history_on_rename(owner_username, vault_id, old_path, new_path)
             if stale:
                 batch.save_all(owner_username, vault_id, stale)
-            for old_path, tomb in renamed_away.items():
-                batch.record_change(owner_username, vault_id, old_path, tomb)
             for changed_path, changed_meta in changed.items():
                 batch.record_change(owner_username, vault_id, changed_path, changed_meta)
-        changed = {**renamed_away, **changed}
         for changed_path, changed_meta in changed.items():
             if recorded is not None:
                 recorded.append(changed_path)
@@ -934,6 +882,8 @@ class SyncServiceServicer:
         # client's, the file would upload and download again on every sync.
         if _safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path):
             return False, "Invalid path"
+        if not _storable_path(self.repository, rel_path):
+            return False, "Invalid path: ends in a space (this server's database can't tell it apart)"
         calculated_hash = hashlib.sha256(data).hexdigest()
         if declared_hash and calculated_hash != declared_hash:
             return False, "Header/eof content hash mismatch"
@@ -1032,7 +982,8 @@ class SyncServiceServicer:
         # The source's lock too, and it's re-checked under it: an upload or delete of the source
         # since the lookup would give the new path other content than its recorded hash. False:
         # not deduplicated -- the caller asks for the bytes instead.
-        if _safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path):
+        if (_safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path)
+                or not _storable_path(self.repository, rel_path)):
             return False
         with path_locks.path_lock(owner_username, vault_id, rel_path, source_meta["path"]):
             current = self.repository.load_one(owner_username, vault_id, source_meta["path"])
@@ -1040,8 +991,9 @@ class SyncServiceServicer:
             if (current is None or current.get("is_deleted") or current.get("content_hash") != source_meta["content_hash"]
                     or not os.path.exists(source_path)):
                 return False
-            # Another spelling of the same file (a case-only rename on a case-insensitive disk):
-            # removing the destination would remove the source.
+            # Another spelling of the same file on a case-insensitive *disk* (a case-only rename on
+            # macOS/Windows): removing the destination would remove the source. (Path keys in the
+            # database compare exactly; this is about the filesystem.)
             if source_meta["path"].casefold() == rel_path.casefold():
                 return False
             # Edited outside sync since the last scan: its bytes aren't the recorded hash.
@@ -1309,7 +1261,8 @@ class SyncServiceServicer:
                 # Absolute, ".", or escaping with "..".
                 return wire_types.RestoreHistoryResponse(ok=False, error="Invalid target path (escape attempt)")
             target_path = safe_target
-            if not writable_target(self._get_vault_path(owner_username, request.vault_id), target_path):
+            if (not writable_target(self._get_vault_path(owner_username, request.vault_id), target_path)
+                    or not _storable_path(self.repository, target_path)):
                 return wire_types.RestoreHistoryResponse(ok=False, error="Invalid target path")
 
             # 3. Locate the file on the server's physical storage

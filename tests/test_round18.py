@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from pumice_server.repository import SqlAlchemyMetadataRepository, make_path_key
+from pumice_server.repository import SqlAlchemyMetadataRepository
 from pumice_server.service import SyncServiceServicer
 from pumice_server.ws_sync_resource import SyncWsSession
 
@@ -27,80 +27,7 @@ def repo():
 TOMB = {"path": "x.md", "modified_at_ms": 5, "size_bytes": 0, "content_hash": "", "is_deleted": True}
 
 
-# ─── 1+2. the path key follows the column's actual collation ────────────────────────────────
-
-
-def test_make_path_key_follows_each_flag():
-    assert make_path_key(False, False, False) is None  # _bin: exact equality
-    ci = make_path_key(True, False, False)
-    assert ci("A.md") == ci("a.md") and ci("café.md") != ci("cafe.md") and ci("a.md ") != ci("a.md")
-    ai = make_path_key(False, True, False)
-    assert ai("café.md") == ai("cafe.md") and ai("A.md") != ai("a.md")
-    nfd = "cafe\u0301.md"
-    assert ai(nfd) == ai("café.md")
-    pad = make_path_key(False, False, True)
-    assert pad("a.md ") == pad("a.md") and pad("A.md") != pad("a.md")
-
-
-class _FakeMySqlConn:
-    def __init__(self, collation, flags):
-        self.collation = collation
-        self.flags = flags
-        self.statements = []
-
-    def execute(self, stmt, *args):
-        sql = str(stmt)
-        self.statements.append(sql)
-        outer = self
-
-        class R:
-            def scalar(self_inner):
-                return outer.collation
-
-            def first(self_inner):
-                return outer.flags
-        return R()
-
-
-def test_the_probe_reads_the_columns_collation_and_its_comparisons():
-    conn = _FakeMySqlConn("utf8mb4_0900_ai_ci", (1, 1, 0))  # case- and accent-insensitive, NO PAD
-    key = SqlAlchemyMetadataRepository._path_key_from_collation(conn)
-    assert key("Café.md") == key("cafe.md")
-    assert key("a.md ") != key("a.md")
-    assert any("COLLATE utf8mb4_0900_ai_ci" in s for s in conn.statements)
-
-
-def test_a_binary_collation_compares_exactly():
-    assert SqlAlchemyMetadataRepository._path_key_from_collation(_FakeMySqlConn("utf8mb4_bin", (0, 0, 0))) is None
-
-
-def test_an_unexpected_collation_name_is_never_put_into_sql():
-    with pytest.raises(ValueError):
-        SqlAlchemyMetadataRepository._path_key_from_collation(_FakeMySqlConn("x; DROP TABLE t", (1, 1, 1)))
-
-
-def test_a_probe_that_fails_falls_back_to_the_dialect_default(repo, caplog):
-    class Broken:
-        def execute(self, *a):
-            raise RuntimeError("no information_schema")
-
-    with caplog.at_level("WARNING"):
-        key = repo._probe_path_key(Broken())
-    assert key is not None and key("A.md ") == key("a.md")
-    assert any("collation" in r.getMessage() for r in caplog.records)
-
-
-def test_only_mysql_and_mariadb_are_probed(repo):
-    probed = []
-    repo._probe_path_key = lambda conn: probed.append(1) or make_path_key(True, False, True)
-    for name, expect in (("mysql", True), ("mariadb", True), ("sqlite", False), ("postgresql", False), ("cubrid", False)):
-        repo._dialect_name = name
-        repo._path_key = None
-        repo._init_path_key()
-        assert (repo.path_key is not None) is expect, name
-
-
-# ─── scan: one key, one row ───────────────────────────────────────────────────────────────────
+# ─── scan: exact path keys ────────────────────────────────────────────────────────────────────
 
 
 def _servicer(tmp_path, repo):
@@ -111,92 +38,12 @@ def _servicer(tmp_path, repo):
     return s, vault
 
 
-def test_an_outside_case_only_rename_on_disk_stays_one_live_row(tmp_path, repo):
-    # On a case/pad-insensitive collation "a.md" and "A.md" are one row: the scan must rename it,
-    # not tombstone one spelling and create the other (which then flip back and forth).
+def test_two_spellings_are_two_files(tmp_path, repo):
     s, vault = _servicer(tmp_path, repo)
-    repo._path_key = make_path_key(True, False, True)
-    (vault / "a.md").write_text("note")
-    s._scan_and_merge(str(vault), "alice", "vault1")
-    os.rename(vault / "a.md", vault / "tmp-rename")
-    os.rename(vault / "tmp-rename", vault / "A.md")
-    rows_after = []
-    for _ in range(3):
-        s._scan_and_merge(str(vault), "alice", "vault1")
-        rows_after.append(len(repo.get_changes_since("alice", "vault1", 0)))
-    live = {p: m for p, m in repo.load_all("alice", "vault1").items() if not m["is_deleted"]}
-    assert list(live) == ["A.md"]
-    assert rows_after[0] == rows_after[1] == rows_after[2]  # no journal rows after the rename itself
-    changes = {c["path"]: c["is_deleted"] for c in repo.get_changes_since("alice", "vault1", 0)}
-    assert changes == {"a.md": True, "A.md": False}  # case-sensitive devices drop the old spelling
-
-
-def test_the_rename_keeps_the_notes_history(tmp_path, repo):
-    s, vault = _servicer(tmp_path, repo)
-    repo._path_key = make_path_key(True, False, True)
-    (vault / "a.md").write_text("note")
-    s._scan_and_merge(str(vault), "alice", "vault1")
-    os.rename(vault / "a.md", vault / "tmp-rename")
-    os.rename(vault / "tmp-rename", vault / "A.md")
-    s._scan_and_merge(str(vault), "alice", "vault1")
-    assert len(repo.get_history("alice", "vault1", "A.md")) == 1
-    assert repo.get_history("alice", "vault1", "a.md") == []
-
-
-def test_an_exact_collation_keeps_two_spellings_as_two_files(tmp_path, repo):
-    s, vault = _servicer(tmp_path, repo)
-    repo._path_key = None  # _bin
     (vault / "a.md").write_text("one")
     (vault / "a.md ").write_text("two")
     merged = s._scan_and_merge(str(vault), "alice", "vault1")
     assert "a.md" in merged and "a.md " in merged
-
-
-# ─── 9. latest change ids fold with the same key ──────────────────────────────────────────────
-
-
-def test_with_a_path_key_unmatched_paths_need_no_per_path_queries(repo):
-    repo._path_key = make_path_key(True, False, True)
-    repo.record_change("alice", "v", "Note.md", dict(TOMB, path="Note.md"))
-    looked_up = []
-    real_one = repo._latest_change_id_for
-    repo._latest_change_id_for = lambda conn, o, v, p: (looked_up.append(p), real_one(conn, o, v, p))[1]
-    real_rows = repo._grouped_latest_rows
-
-    def ci_rows(conn, owner, vault, paths):  # the DB's IN folds case: "note.md" finds "Note.md"
-        rows = real_rows(conn, owner, vault, ["Note.md"] if "note.md" in paths else paths)
-        return rows
-
-    repo._grouped_latest_rows = ci_rows
-    out = repo.get_paths_latest_change_ids("alice", "v", ["note.md"] + [f"none{i}.md" for i in range(20)])
-    assert out == {"note.md": out["note.md"]} and out["note.md"] > 0
-    assert looked_up == []
-
-
-def test_a_row_the_key_cant_place_still_falls_back_to_the_database(repo):
-    # The DB folded something the key doesn't (its collation is wider): the database decides.
-    repo._path_key = make_path_key(True, False, False)
-    repo.record_change("alice", "v", "œuvre.md", dict(TOMB, path="œuvre.md"))
-    real_rows = repo._grouped_latest_rows
-    repo._grouped_latest_rows = lambda conn, o, v, paths: real_rows(conn, o, v, ["œuvre.md"])
-    looked_up = []
-    repo._latest_change_id_for = lambda conn, o, v, p: (looked_up.append(p), 7)[1]
-    out = repo.get_paths_latest_change_ids("alice", "v", ["oeuvre.md"])
-    assert looked_up == ["oeuvre.md"] and out == {"oeuvre.md": 7}
-
-
-# ─── 3. MCP case-only rename on a one-key database ────────────────────────────────────────────
-
-
-def test_a_case_only_mcp_rename_on_a_one_key_database_journals_the_old_spelling_deleted():
-    from test_path_locks import _CaseInsensitiveRepository
-    from pumice_server.mcp_tools import rename_note
-    repo = _CaseInsensitiveRepository()
-    repo.seed_file("alice", "vault1", "Note.md", modified_at_ms=1, size_bytes=1, content_hash="h")
-    rename_note(repo, "alice", "vault1", "Note.md", "note.md", move_file=lambda *_: {})
-    assert repo.load_one("alice", "vault1", "note.md")["is_deleted"] is False
-    journaled = [(p, m["is_deleted"]) for (_o, _v, p, m) in repo.record_change_calls]
-    assert ("Note.md", True) in journaled and ("note.md", False) in journaled
 
 
 # ─── 4. MCP writes create a vault's folder ────────────────────────────────────────────────────
@@ -355,14 +202,3 @@ def test_the_path_component_check_stands_on_its_own(tmp_path, repo, monkeypatch)
             s._get_vault_path("alice", bad)
 
 
-def test_a_recorded_spelling_isnt_tombstoned_while_its_key_is_on_disk(tmp_path, repo):
-    # The other spelling already has a row (a tombstone): no rename, but the recorded spelling
-    # still isn't tombstoned -- on a one-key database that would be the file's own row.
-    s, vault = _servicer(tmp_path, repo)
-    repo._path_key = make_path_key(True, False, True)
-    repo.save_one("alice", "vault1", "a.md", {"path": "a.md", "modified_at_ms": 1, "size_bytes": 4, "content_hash": "h", "is_deleted": False})
-    repo.save_one("alice", "vault1", "A.md", {"path": "A.md", "modified_at_ms": 1, "size_bytes": 0, "content_hash": "", "is_deleted": True})
-    (vault / "A.md").write_text("note")
-    merged = s._scan_and_merge(str(vault), "alice", "vault1")
-    assert merged["A.md"]["is_deleted"] is False
-    assert "a.md" not in merged or merged["a.md"]["is_deleted"] is False
