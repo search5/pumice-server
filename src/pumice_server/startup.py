@@ -46,12 +46,18 @@ def prepare(args, repository) -> bool:
     if not repository.get_user_by_username(admin_user):
         salt = os.urandom(16)
         key = hashlib.pbkdf2_hmac('sha256', admin_password.encode('utf-8'), salt, 100000)
-        repository.create_user(
+        created = repository.create_user(
             username=admin_user,
             password_hash=salt.hex() + ":" + key.hex(),
             name="System Admin",
             email=admin_user,
             is_admin=True,
         )
+        if not created:
+            logger.error(
+                f"Could not create the admin user '{admin_user}': ADMIN_USER must be a plain name "
+                "(no '/', '\\', '.', '..', NUL, trailing space or reserved name). Fix it in .env and restart."
+            )
+            sys.exit(1)
         logger.info(f"Initialized admin user '{admin_user}' in database.")
     return True

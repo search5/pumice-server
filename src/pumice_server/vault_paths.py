@@ -76,9 +76,9 @@ def resolve_vault_dir(vaults_root: str, owner_username: str, vault_id: str,
 
 def safe_rel_path(path: str) -> Optional[str]:
     """The normalized vault-relative file path, or None for one that's empty, absolute, the vault
-    root itself, or escapes it with ".." (see writable_target for the temp folders). "/" is the
+    root itself, contains NUL (no filesystem stores it), or escapes it with ".." (see writable_target for the temp folders). "/" is the
     only separator: a backslash is an ordinary filename character on POSIX."""
-    if not path:
+    if not path or "\x00" in path:
         return None
     p = posixpath.normpath(path)
     if p in (".", "..") or p.startswith("/") or p.startswith("../"):

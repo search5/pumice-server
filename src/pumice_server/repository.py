@@ -14,7 +14,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects import postgresql as pg_types
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.engine import make_url
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool, StaticPool
 from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
 
 from .vault_paths import is_reserved_owner_name, is_plain_owner_name
@@ -460,7 +461,7 @@ _WRITE_OPTION = "pumice_write"
 
 
 def _sqlite_file_setup(engine) -> None:
-    """A file-backed SQLite gets a connection per thread from the pool, and SQLite's own locking
+    """A file-backed SQLite opens a connection per use (NullPool), and SQLite's own locking
     arbitrates: WAL, so a read never waits for another thread's write transaction (it sees the last
     commit); writers queue on busy_timeout. pysqlite's own transaction handling is turned off (it
     would BEGIN only at the first write, after the reads) so each transaction starts here: a
@@ -503,8 +504,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             self.engine = create_engine(
                 connection_url,
                 connect_args={"check_same_thread": False},
-                pool_size=5,
-                max_overflow=10,
+                # A fresh connection per use (opening a SQLite file is cheap): no pool limit for a
+                # waiting writer to exhaust, so a read never queues behind one.
+                poolclass=NullPool,
             )
             _sqlite_file_setup(self.engine)
         else:
@@ -880,13 +882,22 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
               self._custom_domains.c.vault_id, unique=True)
 
     @contextmanager
-    def _write(self):
+    def _write(self, nowait: bool = False):
         """A write transaction (like engine.begin(): commits on success, rolls back on error). On
-        a file SQLite it starts with BEGIN IMMEDIATE (see _sqlite_file_setup)."""
+        a file SQLite it starts with BEGIN IMMEDIATE (see _sqlite_file_setup); nowait=True there
+        fails at once (OperationalError) instead of waiting for another writer."""
         with self.engine.connect() as conn:
             conn.execution_options(**{_WRITE_OPTION: True})
-            with conn.begin():
-                yield conn
+            # Set on the driver connection: through SQLAlchemy it would start a transaction.
+            raw = conn.connection.driver_connection if nowait and self._dialect_name == "sqlite" else None
+            if raw is not None:
+                raw.execute("PRAGMA busy_timeout=0")
+            try:
+                with conn.begin():
+                    yield conn
+            finally:
+                if raw is not None:
+                    raw.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
 
     def init_db(self) -> None:
         # Runs before the owner-scoping migration below: file_metadata/published_files may still
@@ -1901,7 +1912,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             if requested_owner_username == caller_username:
                 return caller_username
 
-        with self._write() as conn:
+        # A read (called on the event loop by WS init): no write lock unless it marks the share.
+        with self.engine.connect() as conn:
             caller = conn.execute(
                 select(self._users.c.email).where(self._users.c.username == caller_username)
             ).fetchone()
@@ -1926,12 +1938,18 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             # a permission check). mark_accepted=True flips it exactly once, from the one call
             # site (SyncWsSession._handle_init) where a live sync connection is the strongest
             # signal of genuine access-taking.
-            if mark_accepted and not share.accepted:
-                conn.execute(
-                    update(self._vault_shares).where(self._vault_shares.c.id == share.id).values(
-                        accepted=True, accepted_at_ms=int(time.time() * 1000),
+        if mark_accepted and not share.accepted:
+            # Only a status label: never wait for another writer for it (this runs on the event
+            # loop); if the database is busy, a later init marks it.
+            try:
+                with self._write(nowait=True) as conn:
+                    conn.execute(
+                        update(self._vault_shares).where(self._vault_shares.c.id == share.id).values(
+                            accepted=True, accepted_at_ms=int(time.time() * 1000),
+                        )
                     )
-                )
+            except OperationalError:
+                logger.info("Share %s/%s not marked accepted yet: database busy", requested_owner_username, vault_id)
 
         return requested_owner_username
 

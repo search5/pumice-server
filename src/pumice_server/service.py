@@ -447,7 +447,7 @@ class SyncServiceServicer:
         return out
 
     def _current_metas(self, owner_username: str, vault_id: str, paths: list) -> dict:
-        # One read for all of them, in one thread hop. No lock: each row is read whole, and a
+        # One read per path (all in one thread hop). No lock: each row is read whole, and a
         # writer saves its row only once its file is in place.
         return {p: self.repository.load_one(owner_username, vault_id, p) for p in paths}
 
@@ -608,11 +608,18 @@ class SyncServiceServicer:
         # delete more conservative).
         # The walk (long: reads and hashes) outside the vault's thread slots; only the locked save in one.
         walk = await asyncio.to_thread(self._scan_walk, vault_path, owner_username, request.vault_id)
-        save_started = []
+        # Who owns the walk's first-scan backups: the save thread (it consumes them, or removes
+        # them if it fails) or, if this request ends before that thread starts (cancelled while
+        # queued for its slot or for an executor thread), the request here -- and then the thread,
+        # starting later, doesn't save at all. Decided once, under the lock.
+        claim = {"by": None}
+        claim_lock = threading.Lock()
 
         def save_with_cursor():
-            # Its first-scan backups are consumed by the save, or removed here if it fails.
-            save_started.append(True)
+            with claim_lock:
+                if claim["by"] is not None:
+                    return None
+                claim["by"] = "save"
             try:
                 return self._scan_with_cursor(vault_path, owner_username, request.vault_id, walk)
             finally:
@@ -622,8 +629,11 @@ class SyncServiceServicer:
             server_files, before_scan, after_scan, latest_change_id = await vault_slots.run_for_vault(
                 owner_username, request.vault_id, save_with_cursor)
         finally:
-            # Never started (cancelled, or failed, waiting for its slot): nobody else will clean up.
-            if not save_started:
+            with claim_lock:
+                ours = claim["by"] is None
+                if ours:
+                    claim["by"] = "request"
+            if ours:
                 self._discard_first_scan(walk)
         latest_change_stamp = (
             await asyncio.to_thread(self.repository.get_change_stamp, owner_username, request.vault_id, latest_change_id)
