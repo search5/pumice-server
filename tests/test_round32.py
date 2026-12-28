@@ -99,38 +99,15 @@ def test_purge_removes_merge_bases_even_if_the_vault_folder_wont_go(tmp_path, mo
     assert not os.path.exists(base_dir)
 
 
-# Round 34 ─────────────────────────────────────────────────────────────────────────────────────
+# Round 34/35: the purge's move-first order was taken back (round 35: it broke purges of vaults on
+# another filesystem, and a failed DB purge could lose files to the temp sweep). A purge whose
+# folder removal fails half way is a listed, accepted case.
 
-def test_a_purge_whose_removal_fails_leaves_nothing_a_scan_takes_for_new(tmp_path, monkeypatch):
-    import shutil
+def test_a_skipped_paths_row_is_tombstoned_once_it_is_a_folder(tmp_path):
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
-    real = shutil.rmtree
-
-    def rmtree(p, *a, **k):
-        if "purge-" in str(p) or str(p) == str(note.parent):
-            return  # nothing removed (a busy file, say)
-        return real(p, *a, **k)
-
-    monkeypatch.setattr(shutil, "rmtree", rmtree)
-    asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
-    assert not note.parent.exists()  # moved out of the vault before the rows went
+    meta = {"path": ".trash/n.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "vault1", ".trash/n.md", meta)
+    (note.parent / ".trash" / "n.md").mkdir(parents=True)
     servicer._scan_and_merge(str(note.parent), "alice", "vault1")
-    assert r.load_one("alice", "vault1", "note.md") is None
-
-
-def test_a_purge_that_cant_move_the_vault_deletes_nothing(tmp_path, monkeypatch):
-    r = _repo()
-    servicer, note, _ = setup_vault(tmp_path, r)
-    real_rename = os.rename
-
-    def rename(src, dst, *a, **k):
-        if str(src) == str(note.parent):
-            raise OSError("busy")
-        return real_rename(src, dst, *a, **k)
-
-    monkeypatch.setattr(os, "rename", rename)
-    response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
-    assert response.ok is False
-    assert r.load_one("alice", "vault1", "note.md") is not None
-    assert note.exists()
+    assert r.load_one("alice", "vault1", ".trash/n.md")["is_deleted"] is True
