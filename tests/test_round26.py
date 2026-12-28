@@ -162,6 +162,8 @@ def test_a_path_the_walk_added_is_rechecked_under_the_lock(tmp_path):
         with real_lock(*a, **k):
             if fresh.exists():  # purged, then the folder re-created by an upload
                 import shutil
+                key = ("alice", "vault1")
+                servicer._purge_generation[key] = servicer._purge_generation.get(key, 0) + 1
                 shutil.rmtree(note.parent)
                 note.parent.mkdir()
                 note.write_text("server version")

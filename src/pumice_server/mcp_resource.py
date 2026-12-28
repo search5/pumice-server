@@ -89,6 +89,7 @@ class McpResource(Resource):
         super().__init__()
         self._repository = repository
         self._data_dir = data_dir
+        self._pads = bool(getattr(repository, "pads_key_spaces", False))
         self._sessions: Dict[str, _McpSession] = {}
 
     def render_OPTIONS(self, request: Request) -> bytes:
@@ -253,7 +254,8 @@ class McpResource(Resource):
         )
 
     def _read_vault_file(self, owner_username: str, vault_id: str, path: str) -> bytes:
-        full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path)
+        full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path,
+                                               refuse_trailing_space=self._pads)
         with open(full_path, "rb") as f:
             return f.read()
 
@@ -266,7 +268,8 @@ class McpResource(Resource):
         same-hash-skip-backup dedup optimization -- write_note is an occasional agent-driven write,
         not continuous sync traffic, so the extra backup-per-write cost doesn't matter here, and
         skipping the dedup check keeps this simpler."""
-        final_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path, must_exist=False)
+        final_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path, must_exist=False,
+                                               refuse_trailing_space=self._pads)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), path):
             raise ToolError(f"Invalid path: '{path}'")
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -305,7 +308,8 @@ class McpResource(Resource):
     def _delete_vault_file(self, owner_username: str, vault_id: str, path: str) -> dict:
         """Backs up the last physical version (if it still exists on disk) then removes it --
         mirrors service.py's _delete_on_server exactly."""
-        full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path)
+        full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path,
+                                               refuse_trailing_space=self._pads)
         backup_file_path = None
         if os.path.exists(full_path):
             backup_file_path = self._backup_vault_file(owner_username, vault_id, full_path)
@@ -316,8 +320,10 @@ class McpResource(Resource):
         """Moves a note's live file to a new path, then backs up the result -- mirrors
         service.py's own rename-detected write path (finalize_pushed_file always backs up the
         file at its new location, even though content is unchanged)."""
-        old_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, old_path)
-        new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path, must_exist=False)
+        old_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, old_path,
+                                               refuse_trailing_space=self._pads)
+        new_full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, new_path, must_exist=False,
+                                               refuse_trailing_space=self._pads)
         if not writable_target(os.path.join(self._data_dir, "vaults", owner_username, vault_id), new_path):
             raise ToolError(f"Invalid path: '{new_path}'")
         # A file already there on disk (put there outside sync, not scanned yet) is never replaced --

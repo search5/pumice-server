@@ -29,16 +29,12 @@ def calculate_sha256(filepath: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def _backup_file(src_path: str, dst_path: str, link: bool = True) -> None:
+def _backup_file(src_path: str, dst_path: str) -> None:
     # A hard link is a directory-entry-only operation (no data copy), so it's far cheaper than
     # shutil.copy2 for backups. It's safe here because the vault write path never edits a file
     # in place — it always writes to a temp file and os.rename()s it in, so the old inode (and
     # anything hard-linked to it) is left untouched. Falls back to an actual copy when hard
-    # links aren't available (e.g. history dir on a different filesystem). link=False copies: for
-    # a file that came from outside sync, which may be edited in place.
-    if not link:
-        shutil.copy2(src_path, dst_path)
-        return
+    # links aren't available (e.g. history dir on a different filesystem).
     try:
         os.link(src_path, dst_path)
     except OSError:
@@ -52,15 +48,6 @@ from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason
 from . import vault_slots  # noqa: E402
 
 TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
-
-
-def _folder_identity(path: str):
-    # Which folder is at path (device, inode), or None: tells a re-created folder from the same one.
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino
 
 
 def _to_vault_key(os_rel_path: str) -> str:
@@ -125,6 +112,9 @@ class SyncServiceServicer:
                  download_concurrency: int = 8, max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES):
         self.data_dir = data_dir
         self.vaults_dir = os.path.join(data_dir, "vaults")
+        # Per vault, how many purges this process has run (one process, so in memory): a scan's
+        # save tells from it whether its vault was purged after the walk began.
+        self._purge_generation: dict = {}
         self.repository = repository
         # Optional: real usage always passes one (see main.py); tests that don't care about
         # /watch notifications can omit it and these call sites just no-op.
@@ -189,9 +179,9 @@ class SyncServiceServicer:
         # The lock-free part (see _scan_save): Delta runs it outside the vault's thread slots.
         snapshot = self.repository.load_all(owner_username, vault_id)
         first_scan: list = []
-        folder = _folder_identity(vault_path)
+        generation = self._purge_generation.get((owner_username, vault_id), 0)
         current_files = self._walk_vault(vault_path, owner_username, vault_id, snapshot, first_scan)
-        return snapshot, current_files, first_scan, folder
+        return snapshot, current_files, first_scan, generation
 
     def _scan_save(self, vault_path: str, owner_username: str, vault_id: str, walk, recorded: Optional[list] = None,
                    cursor: Optional[dict] = None) -> dict:
@@ -200,10 +190,10 @@ class SyncServiceServicer:
         # re-read there: a path some writer (upload, delete, restore, MCP) changed since the walk
         # began keeps that writer's version, never the walk's stale view of it. cursor, if given,
         # gets this vault's latest change id right before and after the save (both under the lock).
-        snapshot, current_files, first_scan, walked_folder = walk
+        snapshot, current_files, first_scan, walked_generation = walk
         # The walk's new paths (not in its snapshot): still there? Checked here, before the lock
         # (a stat each -- a first scan of a large vault would hold every writer for them), and
-        # again under it only if the vault folder was replaced meanwhile (below).
+        # again under it only if the vault was purged meanwhile (below).
         for path in [p for p in current_files if p not in snapshot]:
             if not os.path.exists(os.path.join(vault_path, path)):
                 del current_files[path]
@@ -217,10 +207,10 @@ class SyncServiceServicer:
                     current_files.pop(path, None)  # the tombstone (or nothing) below stands
                 else:
                     current_files[path] = _meta_fields(fresh)
-            # The vault folder replaced since the walk began (a purge, then an upload re-creating
-            # it -- writers that all take this lock): the walk's new paths, known to neither the
-            # snapshot nor the metadata now, are checked again, under the lock.
-            if _folder_identity(vault_path) != walked_folder:
+            # The vault purged since the walk began (then maybe re-created by an upload -- writers
+            # that all take this lock): the walk's new paths, known to neither the snapshot nor the
+            # metadata now, are checked again, under the lock.
+            if self._purge_generation.get((owner_username, vault_id), 0) != walked_generation:
                 for path in [p for p in current_files if p not in snapshot and p not in metadata_files]:
                     if not os.path.exists(os.path.join(vault_path, path)):
                         del current_files[path]
@@ -329,9 +319,7 @@ class SyncServiceServicer:
                             os.makedirs(backup_dir, exist_ok=True)
                             backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
 
-                            # A copy, not a link: this file came from outside sync, which may
-                            # edit it in place -- a linked backup would change with it.
-                            _backup_file(full_path, backup_file_path, link=False)
+                            _backup_file(full_path, backup_file_path)
 
                             # Recorded in the locked save (see _scan_and_merge), only if no
                             # writer recorded the path meanwhile.
@@ -631,21 +619,32 @@ class SyncServiceServicer:
         # checked anyway; if it's off, the id from before the scan (erring low only makes a later
         # delete more conservative).
         # The walk (long: reads and hashes) outside the vault's thread slots; only the locked save in one.
+        # Cancelled during the walk (whose thread runs on): its first-scan backups have no save.
+        # Whoever comes second -- the walk finishing, or the request seeing the cancel -- removes
+        # them; in the walk's own thread if it finishes later, whatever the event loop's state.
+        walk_state = {"walk": None, "cancelled": False}
+        walk_lock = threading.Lock()
+
+        def walk_then_maybe_discard():
+            result = self._scan_walk(vault_path, owner_username, request.vault_id)
+            with walk_lock:
+                walk_state["walk"] = result
+                orphaned = walk_state["cancelled"]
+            if orphaned:
+                self._discard_first_scan(result)
+            return result
+
         loop = asyncio.get_running_loop()
         walk_future = loop.run_in_executor(
-            None, functools.partial(contextvars.copy_context().run, self._scan_walk,
-                                    vault_path, owner_username, request.vault_id))
+            None, functools.partial(contextvars.copy_context().run, walk_then_maybe_discard))
         try:
             walk = await asyncio.shield(walk_future)
         except asyncio.CancelledError:
-            # The walk thread runs on: its first-scan backups, once it's done, have no save.
-            def discard_when_walked(f):
-                if not f.cancelled() and f.exception() is None:
-                    try:
-                        loop.run_in_executor(None, self._discard_first_scan, f.result())
-                    except RuntimeError:  # the loop or its executor is shutting down
-                        self._discard_first_scan(f.result())
-            walk_future.add_done_callback(discard_when_walked)
+            with walk_lock:
+                walk_state["cancelled"] = True
+                finished = walk_state["walk"]
+            if finished is not None:
+                self._discard_first_scan(finished)
             raise
         # Who owns the walk's first-scan backups: the save thread (it consumes them, or removes
         # them if it fails) or, if this request ends before that thread starts (cancelled while
@@ -1393,6 +1392,11 @@ class SyncServiceServicer:
                     with self.repository.batch() as batch:  # together (see _merge_and_save)
                         batch.save_one(owner_username, request.vault_id, target_path, restored)
                         batch.record_change(owner_username, request.vault_id, target_path, restored)
+                    if is_server_merged_path(target_path):
+                        # A device that gets this version merges against it later (see uploads).
+                        with open(dest_file_path, "rb") as f:
+                            self._save_merge_base(owner_username, request.vault_id, target_path,
+                                                  f.read(), row["content_hash"])
                     return restored
 
             meta = await vault_slots.run_for_vault(owner_username, request.vault_id, restore_locked)
@@ -1455,6 +1459,8 @@ class SyncServiceServicer:
                 # Under the vault lock, like the scan's save: no upload, delete or restore lands
                 # half way through (a live row for a file the rmtree removes).
                 with path_locks.vault_lock(owner_username, request.vault_id):
+                    key = (owner_username, request.vault_id)
+                    self._purge_generation[key] = self._purge_generation.get(key, 0) + 1
                     backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
                     for backup_path in backup_paths:
                         try:
