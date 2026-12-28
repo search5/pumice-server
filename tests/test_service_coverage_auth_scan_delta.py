@@ -261,7 +261,7 @@ def test_scan_and_merge_continues_when_first_scan_backup_fails(tmp_path, repo, m
     vault_path.mkdir(parents=True)
     (vault_path / "note.md").write_text("v1")
 
-    def raising_backup(src, dst):
+    def raising_backup(src, dst, **_):
         raise OSError("disk full")
 
     monkeypatch.setattr(service_mod, "_backup_file", raising_backup)

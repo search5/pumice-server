@@ -160,8 +160,11 @@ def test_a_path_the_walk_added_is_rechecked_under_the_lock(tmp_path):
     @contextlib.contextmanager
     def lock_then_vanish(*a, **k):
         with real_lock(*a, **k):
-            if fresh.exists():
-                fresh.unlink()
+            if fresh.exists():  # purged, then the folder re-created by an upload
+                import shutil
+                shutil.rmtree(note.parent)
+                note.parent.mkdir()
+                note.write_text("server version")
             yield
 
     path_locks.vault_lock = lock_then_vanish
