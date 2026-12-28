@@ -2,24 +2,22 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 import json
 import logging
-import threading
 import time
 import uuid
-import weakref
 from typing import Callable, Dict, Any, Optional
 
 from sqlalchemy import (
     create_engine, MetaData, Table, Column, Index, inspect,
     BigInteger, Integer, String, Boolean, Text,
-    select, insert, update, delete, func, true, false, text,
+    select, insert, update, delete, func, true, false, text, event,
 )
 from sqlalchemy.dialects import postgresql as pg_types
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import make_url
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
 
-from .vault_paths import is_reserved_owner_name
+from .vault_paths import is_reserved_owner_name, is_plain_owner_name
 
 # The server runs as exactly one process per database (and data_dir): nothing here guards against a
 # second server process writing the same tables.
@@ -456,85 +454,59 @@ def _as_text(value):
     return value
 
 
-class _ConnectionHold:
-    """Reentrant hold on SQLite's one shared DBAPI connection: the holding thread may connect
-    again (nested connects); other threads wait. Released by count, not by owner: a Connection
-    nobody closed is released when it's garbage-collected, which can happen on any thread."""
-
-    def __init__(self):
-        self._cond = threading.Condition()
-        self._owner = None
-        self._count = 0
-
-    def acquire(self):
-        me = threading.get_ident()
-        with self._cond:
-            while self._count and self._owner != me:
-                self._cond.wait()
-            self._owner = me
-            self._count += 1
-
-    def release(self):
-        with self._cond:
-            if self._count:
-                self._count -= 1
-            if not self._count:
-                self._owner = None
-                self._cond.notify_all()
+# How long a SQLite writer waits for another one's transaction before giving up.
+SQLITE_BUSY_TIMEOUT_MS = 30_000
+_WRITE_OPTION = "pumice_write"
 
 
-class _HeldConnection(Connection):
-    """A Connection that holds its engine's _ConnectionHold from creation until it's closed."""
+def _sqlite_file_setup(engine) -> None:
+    """A file-backed SQLite gets a connection per thread from the pool, and SQLite's own locking
+    arbitrates: WAL, so a read never waits for another thread's write transaction (it sees the last
+    commit); writers queue on busy_timeout. pysqlite's own transaction handling is turned off (it
+    would BEGIN only at the first write, after the reads) so each transaction starts here: a
+    repository write transaction (_write) as BEGIN IMMEDIATE -- it takes the write lock up front,
+    so it can't fail later upgrading a stale read snapshot -- everything else as a plain BEGIN."""
 
-    def __init__(self, engine, *args, **kwargs):
-        hold = engine._pumice_hold
-        hold.acquire()
-        self.__dict__["_pumice_release"] = release = _once(hold.release)
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+        cursor = dbapi_connection.cursor()
         try:
-            super().__init__(engine, *args, **kwargs)
-        except BaseException:
-            release()
-            raise
-        weakref.finalize(self, release)
-
-    def close(self) -> None:
-        try:
-            super().close()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         finally:
-            self.__dict__["_pumice_release"]()
+            cursor.close()
+
+    @event.listens_for(engine, "begin")
+    def _on_begin(conn):
+        write = conn.get_execution_options().get(_WRITE_OPTION)
+        conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
 
 
-def _once(fn):
-    done = []
-
-    def call():
-        if not done:
-            done.append(True)
-            fn()
-    return call
-
-
-def _serialize_sqlite_connection(engine) -> None:
-    """SQLite runs on one DBAPI connection shared by every thread (StaticPool): two threads' work
-    on it would interleave in one transaction -- one's commit committing the other's half-written
-    batch, the other's rollback (a read's close is one too) undoing it. So each Connection holds it
-    from connect to close: reads included. engine.begin(), create_all() and inspect() all go
-    through engine.connect(), which builds the engine's connection class."""
-    engine._pumice_hold = _ConnectionHold()
-    engine._connection_cls = _HeldConnection
+def _is_sqlite_memory(connection_url: str) -> bool:
+    return make_url(connection_url).database in (None, "", ":memory:")
 
 
 class SqlAlchemyMetadataRepository(MetadataRepository):
     def __init__(self, connection_url: str):
         dialect = connection_url.split("://")[0].split("+")[0]
 
-        if dialect == "sqlite":
+        if dialect == "sqlite" and _is_sqlite_memory(connection_url):
+            # In-memory (tests): the database exists only on its connection, so every thread
+            # shares that one.
             self.engine = create_engine(
                 connection_url,
                 connect_args={"check_same_thread": False},
                 poolclass=StaticPool,
             )
-            _serialize_sqlite_connection(self.engine)
+        elif dialect == "sqlite":
+            self.engine = create_engine(
+                connection_url,
+                connect_args={"check_same_thread": False},
+                pool_size=5,
+                max_overflow=10,
+            )
+            _sqlite_file_setup(self.engine)
         else:
             self.engine = create_engine(
                 connection_url,
@@ -907,6 +879,15 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         Index("idx_custom_domains_owner_vault", self._custom_domains.c.owner_username,
               self._custom_domains.c.vault_id, unique=True)
 
+    @contextmanager
+    def _write(self):
+        """A write transaction (like engine.begin(): commits on success, rolls back on error). On
+        a file SQLite it starts with BEGIN IMMEDIATE (see _sqlite_file_setup)."""
+        with self.engine.connect() as conn:
+            conn.execution_options(**{_WRITE_OPTION: True})
+            with conn.begin():
+                yield conn
+
     def init_db(self) -> None:
         # Runs before the owner-scoping migration below: file_metadata/published_files may still
         # need to be dropped and recreated (their primary key changed shape), so create_all() has
@@ -926,7 +907,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             col_type = col.type.compile(dialect=self.engine.dialect)
             stmt = f"ALTER TABLE file_history ADD COLUMN {col.name} {col_type}"
             try:
-                with self.engine.begin() as conn:
+                with self._write() as conn:
                     conn.exec_driver_sql(stmt)
             except Exception:
                 pass  # the column already exists
@@ -940,7 +921,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             col_type = col.type.compile(dialect=self.engine.dialect)
             stmt = f"ALTER TABLE published_files ADD COLUMN {col.name} {col_type}"
             try:
-                with self.engine.begin() as conn:
+                with self._write() as conn:
                     conn.exec_driver_sql(stmt)
             except Exception:
                 pass  # the column already exists
@@ -989,7 +970,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         next startup. A no-op if there's no backup to restore from."""
         backup_name = f"{name}__migration_backup"
         try:
-            with self.engine.begin() as conn:
+            with self._write() as conn:
                 insp = inspect(conn)
                 if not insp.has_table(backup_name):
                     return
@@ -1034,7 +1015,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # key -- history_id -- never changed), so this only needs a backfill UPDATE, not a
         # drop/recreate.
         try:
-            with self.engine.begin() as conn:
+            with self._write() as conn:
                 needs_backfill = conn.exec_driver_sql(
                     "SELECT COUNT(*) FROM file_history WHERE owner_username IS NULL OR owner_username = ''"
                 ).scalar()
@@ -1068,7 +1049,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             if "owner_username" in [c["name"] for c in inspector.get_columns(name)]:
                 continue  # already migrated
             try:
-                with self.engine.begin() as conn:
+                with self._write() as conn:
                     old_rows = conn.exec_driver_sql(f"SELECT {', '.join(cols)} FROM {name}").fetchall()
                     owners = vault_owner_map(conn)
                     transformed = []
@@ -1105,7 +1086,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         if "vault_id" in [c["name"] for c in inspector.get_columns(name)]:
             return  # already migrated
         try:
-            with self.engine.begin() as conn:
+            with self._write() as conn:
                 # Old rows are intentionally discarded on a *successful* migration (see docstring
                 # above) -- _replace_table_safely's rename-aside-then-drop only protects the
                 # failure path (table.create() itself failing used to leave plugin_enablement
@@ -1151,7 +1132,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return self._row_to_meta(row) if row else None
 
     def save_all(self, owner_username: str, vault_id: str, files_meta: Dict[str, Dict[str, Any]]) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             self._save_all(conn, owner_username, vault_id, files_meta)
 
     def _save_all(self, conn, owner_username: str, vault_id: str, files_meta: Dict[str, Dict[str, Any]]) -> None:
@@ -1160,7 +1141,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                          ["owner_username", "vault_id", "path"])
 
     def save_one(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             self._upsert(conn, self._file_metadata, self._meta_record(owner_username, vault_id, path, meta),
                          ["owner_username", "vault_id", "path"])
 
@@ -1168,13 +1149,13 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                     size_bytes: int, content_hash: str, backup_file_path: str,
                     device_name: str, user_name: str,
                     deleted: bool = False, related_path: Optional[str] = None) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(insert(self._file_history).values(**self._history_record(
                 owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
                 backup_file_path, device_name, user_name, deleted, related_path)))
 
     def record_change(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(insert(self._vault_change_log).values(**self._change_record(owner_username, vault_id, path, meta)))
 
     def get_changes_since(self, owner_username: str, vault_id: str, since_change_id: int) -> list:
@@ -1286,7 +1267,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     @contextmanager
     def batch(self):
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             yield _SqlAlchemyBatch(self, conn)
 
     def _ensure_change_log_path_index(self) -> None:
@@ -1347,7 +1328,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             conn.execute(text("RESET lock_timeout"))
 
     def migrate_history_on_rename(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             self._migrate_history_on_rename(conn, owner_username, vault_id, old_path, new_path)
 
     def _migrate_history_on_rename(self, conn, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
@@ -1407,7 +1388,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     def add_published_file(self, owner_username: str, vault_id: str, path: str, content_hash: str,
                             permalink: Optional[str] = None, updated_at_ms: Optional[int] = None,
                             description: Optional[str] = None, image: Optional[str] = None) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             self._upsert(conn, self._published_files, {
                 "owner_username": owner_username,
                 "vault_id": vault_id,
@@ -1420,7 +1401,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             }, ["owner_username", "vault_id", "path"])
 
     def remove_published_file(self, owner_username: str, vault_id: str, path: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 delete(self._published_files).where(
                     self._published_files.c.owner_username == owner_username,
@@ -1464,7 +1445,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # truth for this file, so any alias no longer present (removed from frontmatter, or the
         # list shrank) must stop redirecting -- same reasoning as add_published_file's
         # permalink=None clearing a previously-set permalink.
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 delete(self._published_file_aliases).where(
                     self._published_file_aliases.c.owner_username == owner_username,
@@ -1496,7 +1477,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     def set_custom_domain(self, owner_username: str, vault_id: str, hostname: str,
                            redirect: bool = False) -> None:
         hostname = (hostname or "").strip().lower()
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             if hostname:
                 existing = conn.execute(
                     select(self._custom_domains.c.owner_username, self._custom_domains.c.vault_id)
@@ -1545,7 +1526,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             } if row else None
 
     def enable_plugin(self, owner_username: str, vault_id: str, plugin_id: str, enabled_at_ms: int) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             self._upsert(conn, self._plugin_enablement, {
                 "owner_username": owner_username,
                 "vault_id": vault_id,
@@ -1554,7 +1535,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             }, ["owner_username", "vault_id", "plugin_id"])
 
     def disable_plugin(self, owner_username: str, vault_id: str, plugin_id: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 delete(self._plugin_enablement).where(
                     self._plugin_enablement.c.owner_username == owner_username,
@@ -1587,12 +1568,13 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ]
 
     def create_user(self, username: str, password_hash: str, name: Optional[str] = None, email: Optional[str] = None, is_admin: bool = False) -> bool:
-        # The shared temp folder's name under vaults/ (see vault_paths): never an owner's folder.
-        if is_reserved_owner_name(username):
+        # A username is a folder directly under vaults/ (see vault_paths): one plain name, never
+        # the shared temp folder's.
+        if not is_plain_owner_name(username):
             return False
         if self.pads_key_spaces and username.endswith(" "):
             return False  # would share every vault row with the name without the space
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             existing = conn.execute(
                 select(self._users).where(self._users.c.username == username)
             ).fetchone()
@@ -1615,7 +1597,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return dict(row._mapping) if row else None
 
     def create_device_token(self, token: str, username: str, device_name: str, created_at_ms: int) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(insert(self._device_tokens).values(
                 token=token,
                 username=username,
@@ -1641,11 +1623,11 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return [dict(r._mapping) for r in rows]
 
     def delete_device_token(self, token: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(delete(self._device_tokens).where(self._device_tokens.c.token == token))
 
     def create_oauth_client(self, client_id: str, client_name: str, redirect_uris: list, created_at_ms: int) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(insert(self._oauth_clients).values(
                 client_id=client_id,
                 client_name=client_name,
@@ -1665,7 +1647,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return data
 
     def set_plugin_config_entry(self, owner_username: str, vault_id: str, plugin_id: str, entry_id: str, config_blob_b64: str, updated_at_ms: int) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             self._upsert(conn, self._plugin_config, {
                 "owner_username": owner_username,
                 "vault_id": vault_id,
@@ -1690,7 +1672,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             }
 
     def delete_plugin_config_entry(self, owner_username: str, vault_id: str, plugin_id: str, entry_id: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 delete(self._plugin_config).where(
                     self._plugin_config.c.owner_username == owner_username,
@@ -1747,7 +1729,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         client resuming from an old lastKnownChangeId must still learn every one of its known
         files is gone, not just find "nothing changed since then" because the rows it would have
         compared against no longer exist at all."""
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             backup_paths = [
                 self._dec(r.backup_file_path) for r in conn.execute(
                     select(self._file_history.c.backup_file_path).where(
@@ -1794,24 +1776,24 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             ]
 
     def delete_user(self, username: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(delete(self._users).where(self._users.c.username == username))
 
     def update_user_password(self, username: str, password_hash: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 update(self._users).where(self._users.c.username == username).values(password_hash=password_hash)
             )
 
     def update_user_profile(self, username: str, name: str, email: str) -> None:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             conn.execute(
                 update(self._users).where(self._users.c.username == username).values(name=name, email=email)
             )
 
     def add_vault_share(self, owner_username: str, vault_id: str, email: str) -> str:
         email = email.strip().lower()
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             existing = conn.execute(
                 select(self._vault_shares).where(
                     self._vault_shares.c.owner_username == owner_username,
@@ -1844,7 +1826,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return [dict(r._mapping) for r in rows]
 
     def remove_vault_share(self, owner_username: str, vault_id: str, share_uid: str) -> bool:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             result = conn.execute(
                 delete(self._vault_shares).where(
                     self._vault_shares.c.owner_username == owner_username,
@@ -1855,7 +1837,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             return result.rowcount > 0
 
     def remove_vault_share_by_invited_user(self, caller_username: str, owner_username: str, vault_id: str) -> bool:
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             caller = conn.execute(
                 select(self._users.c.email).where(self._users.c.username == caller_username)
             ).fetchone()
@@ -1919,7 +1901,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             if requested_owner_username == caller_username:
                 return caller_username
 
-        with self.engine.begin() as conn:
+        with self._write() as conn:
             caller = conn.execute(
                 select(self._users.c.email).where(self._users.c.username == caller_username)
             ).fetchone()

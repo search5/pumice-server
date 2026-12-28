@@ -185,12 +185,6 @@ class SyncServiceServicer:
         # began keeps that writer's version, never the walk's stale view of it. cursor, if given,
         # gets this vault's latest change id right before and after the save (both under the lock).
         snapshot, current_files, first_scan = walk
-        # Found by the walk but new since its snapshot: still there? Checked here, before the lock
-        # (a first scan can mean every file). A file an outside process removes after this is
-        # like any outside edit: the next scan sees it.
-        for path in [p for p in current_files if p not in snapshot]:
-            if not os.path.exists(os.path.join(vault_path, path)):
-                del current_files[path]
         with path_locks.vault_lock(owner_username, vault_id):
             metadata_files = self.repository.load_all(owner_username, vault_id)
             for path in set(snapshot) | set(metadata_files):
@@ -201,10 +195,12 @@ class SyncServiceServicer:
                     current_files.pop(path, None)  # the tombstone (or nothing) below stands
                 else:
                     current_files[path] = _meta_fields(fresh)
-            # A purge since the walk removed the whole vault (and its rows): nothing the walk found
-            # is there any more. (A writer's delete shows in the metadata above.)
-            if not os.path.isdir(vault_path):
-                for path in [p for p in current_files if p not in metadata_files]:
+            # Found by the walk but known to neither the snapshot nor the metadata now: still there?
+            # Checked under the lock -- a purge (then an upload re-creating the vault folder) can
+            # have run between the walk and here, and those writers all take this lock. Only the
+            # walk's new paths (a stat each); a writer's own changes show in the metadata above.
+            for path in [p for p in current_files if p not in snapshot and p not in metadata_files]:
+                if not os.path.exists(os.path.join(vault_path, path)):
                     del current_files[path]
             for entry in [e for e in first_scan if e[0] not in current_files]:
                 try:

@@ -43,21 +43,31 @@ def is_reserved_owner_name(name: str) -> bool:
     return name.casefold() == SHARED_TEMP_DIR
 
 
+def is_plain_owner_name(name: str) -> bool:
+    """A username names one folder directly under vaults/ (and history/ etc.): the same rule as a
+    vault id (not empty, ".", "..", no path separator of this OS), no NUL, and not the reserved
+    shared temp folder's name."""
+    return isinstance(name, str) and "\x00" not in name and is_plain_vault_id(name) and not is_reserved_owner_name(name)
+
+
 def resolve_vault_dir(vaults_root: str, owner_username: str, vault_id: str,
                       refuse_trailing_space: bool = False) -> str:
     """The absolute folder of one owner's vault under vaults_root (data_dir/vaults). ValueError
-    for a reserved owner name, a vault id that isn't one plain folder name, or a result that isn't
+    for an owner or vault id that isn't one plain folder name (see is_plain_owner_name), or a result that isn't
     a proper subfolder of the owner's folder -- a path-component check, not a string prefix
     (".../alice" is a prefix of ".../alice2"). The one rule every vault-path helper uses."""
-    if is_reserved_owner_name(owner_username):
+    if not is_plain_owner_name(owner_username):
         raise ValueError("Invalid owner")
-    if not is_plain_vault_id(vault_id):
+    if not is_plain_vault_id(vault_id) or "\x00" in vault_id:
         raise ValueError("Invalid vault ID")
     # Where the database compares the owner/vault key columns space-padded ('v' = 'v '), a name
     # ending in a space would share rows with the one without it.
     if refuse_trailing_space and (owner_username.endswith(" ") or vault_id.endswith(" ")):
         raise ValueError("Invalid vault ID: ends in a space, which this server's database can't tell apart")
-    owner_dir = os.path.abspath(os.path.join(vaults_root, owner_username))
+    root = os.path.abspath(vaults_root)
+    owner_dir = os.path.abspath(os.path.join(root, owner_username))
+    if os.path.dirname(owner_dir) != root:  # exactly one folder below vaults/
+        raise ValueError("Invalid owner")
     vault_path = os.path.abspath(os.path.join(owner_dir, vault_id))
     if vault_path == owner_dir or os.path.commonpath([owner_dir, vault_path]) != owner_dir:
         raise ValueError("Invalid vault ID")

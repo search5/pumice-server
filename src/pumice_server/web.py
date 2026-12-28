@@ -16,6 +16,7 @@ from pyramid.response import Response
 from pyramid.view import view_config
 
 from .repository import CustomDomainAlreadyClaimedError
+from .vault_paths import is_plain_owner_name
 from .plugin_registry import discover_plugins
 from .plugin_loader import load_plugin_autofill_paths, load_plugin_config_fields, run_enabled_plugins, suggest_plugin_autofill
 from .plugin_config_crypto import PluginConfigEncryptionError, decrypt_json, encrypt_json
@@ -2421,7 +2422,10 @@ def admin_user_create_view(request):
         email = body.get("email")
         if not username or not password:
             return Response(status=400, body=json.dumps({"error": "Missing username or password"}).encode("utf-8"), content_type="application/json")
-            
+        # The username is a folder directly under vaults/: one plain name (see vault_paths).
+        if not is_plain_owner_name(username):
+            return Response(status=400, body=json.dumps({"error": "Invalid username: it must be one plain folder name"}).encode("utf-8"), content_type="application/json")
+
         pw_hash = hash_password(password)
         success = request.repository.create_user(
             username=username,

@@ -323,8 +323,17 @@ class McpResource(Resource):
         # A file already there on disk (put there outside sync, not scanned yet) is never replaced --
         # os.rename would overwrite it silently. The same file under another spelling (a case-only
         # rename on a case-insensitive disk) is fine.
-        if os.path.exists(new_full_path) and not os.path.samefile(old_full_path, new_full_path):
-            raise ToolError(f"'{new_path}' already exists on disk -- rename_note refuses to overwrite it")
+        # The source known to the index but gone from disk (removed outside sync, not scanned yet):
+        # a tool error, not samefile's FileNotFoundError.
+        if not os.path.isfile(old_full_path):
+            raise ToolError(f"'{old_path}' not found on disk")
+        if os.path.exists(new_full_path):
+            try:
+                same = os.path.samefile(old_full_path, new_full_path)
+            except OSError as e:  # either side gone (or unreadable) since the checks above
+                raise ToolError(f"rename_note can't check '{new_path}' on disk: {e.strerror or e}")
+            if not same:
+                raise ToolError(f"'{new_path}' already exists on disk -- rename_note refuses to overwrite it")
         os.makedirs(os.path.dirname(new_full_path), exist_ok=True)
         os.rename(old_full_path, new_full_path)
         backup_file_path = self._backup_vault_file(owner_username, vault_id, new_full_path)
