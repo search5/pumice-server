@@ -6,6 +6,7 @@ A conditional delete checks the file and then removes it; every other writer of 
 can land between the check and the remove. One lock per vault, never one per path.
 """
 
+import os
 import threading
 
 from pumice_server import path_locks
@@ -477,7 +478,7 @@ def test_mcp_tools_refuse_a_vault_id_that_leaves_the_owners_folder(tmp_path):
     (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)
     kwargs = dict(read_vault_file=resource._read_vault_file, write_vault_file=resource._write_vault_file,
                   delete_vault_file=resource._delete_vault_file, move_vault_file=resource._move_vault_file)
-    for bad in ("..", ".", "", "../bob", "a/b", "a\\b"):
+    for bad in ("..", ".", "", "../bob", "a/b") + (("a\\b",) if os.sep == "\\" else ()):
         for tool, args in (("write_note", {"path": "bob/vault1/note.md", "content": "pwned"}),
                            ("read_note", {"path": "bob/vault1/note.md"})):
             with pytest.raises(ToolError):
@@ -524,7 +525,7 @@ def test_the_dispatcher_refuses_a_non_plain_vault_id_before_any_lookup():
     from pumice_server.mcp_tool_registry import dispatch_tool_call
     from pumice_server.mcp_tools import ToolError
     repo = FakeRepository()
-    for bad in ("..", ".", "a/b", "a\\b"):
+    for bad in ("..", ".", "a/b") + (("a\\b",) if os.sep == "\\" else ()):
         with pytest.raises(ToolError, match="vault_id"):
             dispatch_tool_call(repo, "alice", "list_files", {"vault_id": bad})
 

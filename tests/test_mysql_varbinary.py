@@ -137,8 +137,16 @@ def test_a_path_longer_than_the_mysql_column_is_refused_not_truncated(repo):
 
 
 def test_other_databases_have_no_byte_limit_only_the_varchar_character_limit(repo):
-    # VARCHAR(500) holds 500 characters, whatever their UTF-8 width.
-    assert repo.max_path_bytes is None and repo.max_path_chars == 500
+    if repo.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("on MySQL/MariaDB the key columns are VARBINARY: the byte limit applies (tests above)")
+    # VARCHAR(500) holds 500 characters, whatever their UTF-8 width -- where the database enforces
+    # it; SQLite doesn't, so there's no limit at all.
+    assert repo.max_path_bytes is None
+    if repo.engine.dialect.name == "sqlite":
+        assert repo.max_path_chars is None
+        assert _storable_path(repo, "a" * 501) is True
+        return
+    assert repo.max_path_chars == 500
     assert _storable_path(repo, "\uac00" * 500) is True   # 1500 bytes
     assert _storable_path(repo, "a" * 501) is False
 

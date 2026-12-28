@@ -42,7 +42,7 @@ MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
 
 
-from .vault_paths import resolve_vault_dir, is_plain_vault_id, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
+from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
 TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
@@ -84,17 +84,18 @@ def _stored_fields(meta: Optional[dict]):
 
 
 def _storable_path(repository, rel_path: str) -> bool:
-    # Where the database's exact collation still compares space-padded ('a.md' = 'a.md '), a path
-    # ending in a space would share a key with the one without it: refused, never stored. A path
-    # longer (in UTF-8 bytes) than the path columns hold is refused too, never truncated.
-    if getattr(repository, "pads_trailing_spaces", False) is True and rel_path.endswith(" "):
-        return False
-    limit = getattr(repository, "max_path_bytes", None)
-    if isinstance(limit, int) and len(rel_path.encode("utf-8")) > limit:
-        return False
-    # A path column still VARCHAR(n) (not converted) holds n characters.
-    chars = getattr(repository, "max_path_chars", None)
-    return not (isinstance(chars, int) and len(rel_path) > chars)
+    # See vault_paths.unstorable_reason.
+    return unstorable_reason(repository, rel_path) is None
+
+
+def _upload_refusal(repository, vault_path: str, rel_path: str) -> Optional[str]:
+    """Why a writer refuses rel_path (the reason sent back), or None."""
+    if _safe_rel_path(rel_path) != rel_path:
+        return "Invalid path: not in normal form (empty, absolute, '.'/'..' or doubled separators)"
+    if not writable_target(vault_path, rel_path):
+        return "Invalid path: reserved for the server's temporary files"
+    reason = unstorable_reason(repository, rel_path)
+    return f"Invalid path: {reason}" if reason else None
 
 
 def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
@@ -161,7 +162,8 @@ class SyncServiceServicer:
     def _get_vault_path(self, owner_username: str, vault_id: str) -> str:
         # One plain folder under the owner's (see vault_paths.resolve_vault_dir): not ".", "..", a
         # separator, or empty, never the shared temp dir's name as an owner.
-        return resolve_vault_dir(self.vaults_dir, owner_username, vault_id)
+        return resolve_vault_dir(self.vaults_dir, owner_username, vault_id,
+                                 refuse_trailing_space=getattr(self.repository, "pads_key_spaces", False) is True)
 
     def _scan_and_merge(self, vault_path: str, owner_username: str, vault_id: str, recorded: Optional[list] = None,
                         cursor: Optional[dict] = None) -> dict:
@@ -793,8 +795,7 @@ class SyncServiceServicer:
         # Never asked for as an upload: a path any writer would refuse (not in normal form, inside a
         # server temp dir or the marker itself, or one the store can't hold) -- reported instead.
         def uploadable(p: str) -> bool:
-            return (_safe_rel_path(p) == p and writable_target(vault_path, p)
-                    and _storable_path(self.repository, p))
+            return _upload_refusal(self.repository, vault_path, p) is None
 
         rejected_paths = [p for p in need_upload if not uploadable(p)]
         if rejected_paths:
@@ -905,10 +906,9 @@ class SyncServiceServicer:
         differs from it, the two are merged instead of the older one being overwritten."""
         # Refused, not rewritten, when not in normal form: stored under another key than the
         # client's, the file would upload and download again on every sync.
-        if _safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path):
-            return False, "Invalid path"
-        if not _storable_path(self.repository, rel_path):
-            return False, "Invalid path: ends in a space (this server's database can't tell it apart)"
+        refusal = _upload_refusal(self.repository, self._get_vault_path(owner_username, vault_id), rel_path)
+        if refusal:
+            return False, refusal
         calculated_hash = hashlib.sha256(data).hexdigest()
         if declared_hash and calculated_hash != declared_hash:
             return False, "Header/eof content hash mismatch"
@@ -1007,8 +1007,7 @@ class SyncServiceServicer:
         # The source's lock too, and it's re-checked under it: an upload or delete of the source
         # since the lookup would give the new path other content than its recorded hash. False:
         # not deduplicated -- the caller asks for the bytes instead.
-        if (_safe_rel_path(rel_path) != rel_path or not writable_target(self._get_vault_path(owner_username, vault_id), rel_path)
-                or not _storable_path(self.repository, rel_path)):
+        if _upload_refusal(self.repository, self._get_vault_path(owner_username, vault_id), rel_path):
             return False
         with path_locks.path_lock(owner_username, vault_id, rel_path, source_meta["path"]):
             current = self.repository.load_one(owner_username, vault_id, source_meta["path"])
