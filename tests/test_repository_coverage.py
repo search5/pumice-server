@@ -25,6 +25,11 @@ from sqlalchemy import inspect as sa_inspect
 from pumice_server.repository import CustomDomainAlreadyClaimedError, SqlAlchemyMetadataRepository
 
 
+def _text_row(row):
+    # A raw driver row: on MySQL/MariaDB the key columns are VARBINARY, so they come back as bytes.
+    return tuple(v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else v for v in row)
+
+
 @pytest.fixture
 def repo():
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
@@ -63,6 +68,8 @@ def _autoincrement_pk(r) -> str:
 
 def test_init_db_migrates_legacy_tables_using_the_vault_owner_table():
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    if r.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("a legacy schema with VARCHAR keys can't be created on MySQL/MariaDB (key over 3072 bytes in utf8mb4); the migration's MySQL byte handling is covered in test_round22")
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE file_metadata")
         conn.exec_driver_sql(
@@ -192,6 +199,8 @@ def test_init_db_is_a_no_op_for_an_already_owner_scoped_database(repo):
 
 def test_file_history_backfill_failure_is_caught_and_leaves_owner_username_unbackfilled(monkeypatch):
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    if r.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("a legacy schema with VARCHAR keys can't be created on MySQL/MariaDB (key over 3072 bytes in utf8mb4); the migration's MySQL byte handling is covered in test_round22")
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE file_history")
         conn.exec_driver_sql(
@@ -264,7 +273,7 @@ def test_file_metadata_recreate_failure_is_recovered_by_restoring_the_pre_migrat
     assert columns[0] == "vault_id"
     with r.engine.connect() as conn:
         row = conn.exec_driver_sql("SELECT * FROM file_metadata").fetchone()
-    assert tuple(row) == ("vault-1", "a.md", 1, 10, "h", 0)
+    assert _text_row(row) == ("vault-1", "a.md", 1, 10, "h", 0)
     # No leftover backup table from the failed attempt.
     assert not sa_inspect(r.engine).has_table("file_metadata__migration_backup")
 
@@ -302,7 +311,7 @@ def test_plugin_enablement_recreate_failure_is_recovered_by_restoring_the_pre_mi
     assert "vault_id" not in columns  # still the pre-migration (old) schema
     with r.engine.connect() as conn:
         row = conn.exec_driver_sql("SELECT * FROM plugin_enablement").fetchone()
-    assert tuple(row) == ("alice", "old-plugin", 1000)
+    assert _text_row(row) == ("alice", "old-plugin", 1000)
     assert not sa_inspect(r.engine).has_table("plugin_enablement__migration_backup")
 
     # The migration retries on the next (non-monkeypatched) startup and now succeeds.
@@ -343,7 +352,7 @@ def test_restore_table_backup_drops_a_partial_new_table_before_restoring_the_bac
     assert columns[0] == "vault_id"  # restored to the original (pre-migration) schema, not the partial new one
     with r.engine.connect() as conn:
         row = conn.exec_driver_sql("SELECT * FROM file_metadata").fetchone()
-    assert tuple(row) == ("vault-1", "a.md", 1, 10, "h", 0)
+    assert _text_row(row) == ("vault-1", "a.md", 1, 10, "h", 0)
 
 
 def test_restore_table_backup_swallows_its_own_failure_instead_of_raising(monkeypatch, caplog):
@@ -512,6 +521,8 @@ def test_clearing_the_permalink_by_republishing_without_it_removes_the_lookup(re
 
 
 def test_init_db_migrates_a_pre_permalink_published_files_table(repo):
+    if repo.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("a legacy schema with VARCHAR keys can't be created on MySQL/MariaDB (key over 3072 bytes in utf8mb4); the migration's MySQL byte handling is covered in test_round22")
     # Simulates a deployment from before permalink/updated_at_ms existed -- the plain ADD COLUMN
     # backfill (same pattern as file_history's deleted/related_path columns) must tolerate
     # running against a published_files table that already has the modern owner-scoped PK but
@@ -570,6 +581,8 @@ def test_republishing_without_description_or_image_clears_them(repo):
 
 
 def test_init_db_migrates_a_pre_description_image_published_files_table(repo):
+    if repo.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("a legacy schema with VARCHAR keys can't be created on MySQL/MariaDB (key over 3072 bytes in utf8mb4); the migration's MySQL byte handling is covered in test_round22")
     # Simulates a deployment from before description/image existed (but permalink/updated_at_ms
     # already did) -- the ADD COLUMN backfill must handle each new column independently of the
     # others' migration history.

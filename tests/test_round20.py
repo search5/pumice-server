@@ -85,9 +85,9 @@ def test_postgres_before_12_has_only_deterministic_collations(repo):
 
 def test_the_verdict_is_taken_from_the_actual_columns():
     states = {k[:2]: (True, False) for k in KEY_COLUMNS}
-    assert SqlAlchemyMetadataRepository._verdict(states) == (True, False)
+    assert SqlAlchemyMetadataRepository._verdict(states) == (True, False, False)
     states[("file_history", "path")] = (True, True)
-    assert SqlAlchemyMetadataRepository._verdict(states) == (True, True)
+    assert SqlAlchemyMetadataRepository._verdict(states) == (True, True, False)
     states[("vault_change_log", "vault_id")] = (False, False)
     assert SqlAlchemyMetadataRepository._verdict(states)[0] is False
 

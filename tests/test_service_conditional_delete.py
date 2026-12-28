@@ -304,7 +304,10 @@ def test_init_db_adds_the_path_index_to_an_existing_change_log(tmp_path):
     r = SqlAlchemyMetadataRepository(url)
     r.init_db()
     with r.engine.begin() as conn:
-        conn.execute(text("DROP INDEX IF EXISTS idx_change_log_owner_vault_path"))
+        if r.engine.dialect.name in ("mysql", "mariadb"):
+            conn.execute(text("DROP INDEX idx_change_log_owner_vault_path ON vault_change_log"))
+        else:
+            conn.execute(text("DROP INDEX IF EXISTS idx_change_log_owner_vault_path"))
     r2 = SqlAlchemyMetadataRepository(url)
     r2.init_db()
     names = {i["name"] for i in inspect(r2.engine).get_indexes("vault_change_log")}

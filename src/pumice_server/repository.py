@@ -237,6 +237,9 @@ class MetadataRepository(ABC):
     # Whether the database's exact path collation still compares space-padded ('a.md' = 'a.md '):
     # then a path ending in a space is refused by every writer (see service._storable_path).
     pads_trailing_spaces = False
+    # The owner/vault key columns compare space-padded: a username or vault id ending in a space is
+    # refused (it would share rows with the one without it).
+    pads_key_spaces = False
     # Whether every key column (path, vault_id, owner_username) compares exactly. When not (an
     # ALTER failed, a column in another charset), Delta runs degraded: a tombstone no longer
     # deletes by cursor alone, only by a matching base_hash/local_hash.
@@ -441,6 +444,13 @@ class MetadataRepository(ABC):
         pass
 
 
+def _as_text(value):
+    # A raw read (exec_driver_sql) of a VARBINARY column returns bytes.
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8")
+    return value
+
+
 class SqlAlchemyMetadataRepository(MetadataRepository):
     def __init__(self, connection_url: str):
         dialect = connection_url.split("://")[0].split("+")[0]
@@ -465,10 +475,12 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         self._empty_sentinel = self._empty_sentinel_for(self._dialect_name)
         # Until the columns themselves are checked (_run_path_collation_upgrade).
         self.pads_trailing_spaces = self._pads_for(self._dialect_name)
+        self.pads_key_spaces = self._pads_for(self._dialect_name)
         self.exact_paths = True
         binary = self._dialect_name in Utf8Bytes.BINARY_DIALECTS
         self.max_path_bytes = PATH_BYTES if binary else None
-        self.max_path_chars = None if binary else PATH_LENGTH
+        # SQLite doesn't enforce a VARCHAR length: no limit there. PostgreSQL / CUBRID VARCHAR(n) do.
+        self.max_path_chars = None if binary or self._dialect_name == "sqlite" else PATH_LENGTH
         # (bytes, chars) found by the startup upgrade from the actual path columns.
         self._path_limits = (self.max_path_bytes, self.max_path_chars)
         self._meta = MetaData()
@@ -489,8 +501,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         try:
             with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
                 states = self._upgrade_path_collations(conn, self._dialect_name, target)
-            self.exact_paths, pads = self._verdict(states)
-            self.pads_trailing_spaces = pads
+            self.exact_paths, self.pads_trailing_spaces, self.pads_key_spaces = self._verdict(states)
             self.max_path_bytes, self.max_path_chars = self._path_limits
         except Exception as e:  # unknown counts as not exact -- and the strictest path limits
             self.exact_paths = False
@@ -506,11 +517,13 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     @staticmethod
     def _verdict(states: Dict[tuple, tuple]):
-        """(all key columns exact, any path column pads) from the columns' actual behavior."""
+        """(all key columns exact, any path column pads, any owner/vault key column pads) from the
+        columns' actual behavior."""
         exact = bool(states) and all(e for e, _ in states.values())
         path_cols = set(PATH_COLUMNS)
-        pads = any(p for (t, c), (_, p) in states.items() if (t, c) in path_cols)
-        return exact, pads
+        pads_paths = any(p for (t, c), (_, p) in states.items() if (t, c) in path_cols)
+        pads_keys = any(p for (t, c), (_, p) in states.items() if (t, c) not in path_cols)
+        return exact, pads_paths, pads_keys
 
     def _upgrade_path_collations(self, conn, dialect_name: str, target: Optional[str]) -> Dict[tuple, tuple]:
         """Converts each key column of an existing database to exact comparison, one column at a
@@ -957,22 +970,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # to happen first to guarantee file_history and the other untouched tables exist, and the
         # migration step below handles file_metadata/published_files on its own.
         self._meta.create_all(self.engine)
-        # create_all() doesn't change a table that already exists: an older database's path columns
-        # get their exact collation here.
-        self._run_path_collation_upgrade()
-        # create_all() doesn't add an index to a table that already exists.
-        try:
-            # On a fresh install create_all() above already built it (an empty table). On an
-            # upgrade the table can be big: on Postgres it's built CONCURRENTLY (writes go on
-            # meanwhile), which can't run inside a transaction block.
-            if self._dialect_name == "postgresql":
-                with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                    self._upgrade_change_log_path_index_pg(conn)
-            else:
-                self._ensure_change_log_path_index()
-        except Exception as e:  # startup goes on (it's a lookup speed-up), but visibly
-            logger.error(f"Could not create idx_change_log_owner_vault_path: {e}")
-
         # Safely backfill new columns (deleted, related_path) onto a pre-existing file_history table.
         # The column type name isn't hardcoded — it's obtained from SQLAlchemy's type compiler per
         # dialect (e.g. CUBRID compiles Boolean to SMALLINT; using "BOOLEAN" literally in ALTER TABLE
@@ -1003,6 +1000,25 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
         self._migrate_to_owner_scoped_schema()
         self._migrate_plugin_enablement_to_vault_scoped_schema()
+        self._canonicalize_device_token_usernames()
+        # Last: the migrations above read and rewrite rows of the old schema with plain string
+        # keys, before those columns change storage (MySQL/MariaDB: VARCHAR -> VARBINARY, whose
+        # raw reads return bytes) or collation; create_all() doesn't change an existing table,
+        # so an older database's key columns get their exact comparison here.
+        self._run_path_collation_upgrade()
+        # create_all() doesn't add an index to a table that already exists.
+        try:
+            # On a fresh install create_all() above already built it (an empty table). On an
+            # upgrade the table can be big: on Postgres it's built CONCURRENTLY (writes go on
+            # meanwhile), which can't run inside a transaction block.
+            if self._dialect_name == "postgresql":
+                with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                    self._upgrade_change_log_path_index_pg(conn)
+            else:
+                self._ensure_change_log_path_index()
+        except Exception as e:  # startup goes on (it's a lookup speed-up), but visibly
+            logger.error(f"Could not create idx_change_log_owner_vault_path: {e}")
+
 
     def _replace_table_safely(self, conn, name: str, new_table: Table, populate: Callable[[Any], None]) -> None:
         """Swaps `name`'s table for `new_table` (same name, new schema) without ever risking data
@@ -1066,7 +1082,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             try:
                 with self.engine.connect() as own:
                     rows = own.exec_driver_sql("SELECT vault_id, owner_username FROM vault_owner").fetchall()
-                legacy_owners = {r[0]: r[1] for r in rows}
+                legacy_owners = {_as_text(r[0]): _as_text(r[1]) for r in rows}
             except Exception as e:
                 logger.error(f"Could not read legacy vault_owner table during migration: {e}")
             return legacy_owners
@@ -1114,10 +1130,11 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 with self.engine.begin() as conn:
                     old_rows = conn.exec_driver_sql(f"SELECT {', '.join(cols)} FROM {name}").fetchall()
                     owners = vault_owner_map(conn)
-                    transformed = [
-                        {**dict(zip(cols, row)), "owner_username": owners.get(row[0], "")}
-                        for row in old_rows
-                    ]
+                    transformed = []
+                    for row in old_rows:
+                        record = {c: _as_text(v) for c, v in zip(cols, row)}
+                        record["owner_username"] = owners.get(record["vault_id"], "")
+                        transformed.append(record)
 
                     def populate(c, table=table, transformed=transformed) -> None:
                         if transformed:
@@ -1632,6 +1649,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # The shared temp folder's name under vaults/ (see vault_paths): never an owner's folder.
         if is_reserved_owner_name(username):
             return False
+        if self.pads_key_spaces and username.endswith(" "):
+            return False  # would share every vault row with the name without the space
         with self.engine.begin() as conn:
             existing = conn.execute(
                 select(self._users).where(self._users.c.username == username)
@@ -1668,7 +1687,45 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             row = conn.execute(
                 select(self._device_tokens).where(self._device_tokens.c.token == token)
             ).fetchone()
-            return dict(row._mapping) if row else None
+            if not row:
+                return None
+            device = dict(row._mapping)
+            # A token made before login stored the canonical spelling (and missed by the startup
+            # pass): it names the owner as the users row spells it -- the key columns compare
+            # exactly.
+            canonical = self._canonical_usernames(conn).get(device["username"].casefold())
+            if canonical:
+                device["username"] = canonical
+            return device
+
+    def _canonical_usernames(self, conn) -> Dict[str, str]:
+        """casefold(username) -> the users row's spelling, for names no other user shares
+        case-insensitively (an ambiguous spelling is never guessed)."""
+        seen: Dict[str, Optional[str]] = {}
+        for (name,) in conn.execute(select(self._users.c.username)).fetchall():
+            key = name.casefold()
+            seen[key] = None if key in seen else name
+        return {k: v for k, v in seen.items() if v is not None}
+
+    def _canonicalize_device_token_usernames(self) -> None:
+        """device_tokens made before login stored the canonical username can spell it otherwise
+        ('Alice' for 'alice' -- matched by a case-insensitive users lookup). Once, at startup,
+        they're rewritten to the users row's spelling: the vault key columns compare exactly."""
+        try:
+            with self.engine.begin() as conn:
+                canonical = self._canonical_usernames(conn)
+                rows = conn.execute(select(self._device_tokens.c.token, self._device_tokens.c.username)).fetchall()
+                fixed = 0
+                for token, name in rows:
+                    want = canonical.get(name.casefold())
+                    if want and want != name:
+                        conn.execute(update(self._device_tokens)
+                                     .where(self._device_tokens.c.token == token).values(username=want))
+                        fixed += 1
+            if fixed:
+                logger.info(f"Canonicalized the username of {fixed} device token(s)")
+        except Exception as e:
+            logger.error(f"Could not canonicalize device token usernames: {e}")
 
     def list_device_tokens(self, username: str) -> list:
         with self.engine.connect() as conn:

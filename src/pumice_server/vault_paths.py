@@ -27,15 +27,21 @@ TEMP_DIR_MARKER = ".pumice-owned"
 
 def is_plain_vault_id(vault_id: str) -> bool:
     """A vault id names one folder under vaults/<owner>/: not empty, ".", ".." or containing a
-    separator (which would reach another owner's vaults)."""
-    return isinstance(vault_id, str) and vault_id not in ("", ".", "..") and "/" not in vault_id and "\\" not in vault_id
+    path separator of this OS (which would reach another owner's vaults). On POSIX a backslash
+    is an ordinary name character (as in file paths, see safe_rel_path); on Windows it's the
+    separator."""
+    if not isinstance(vault_id, str) or vault_id in ("", ".", ".."):
+        return False
+    separators = {"/", os.sep} | ({os.altsep} if os.altsep else set())
+    return not any(sep in vault_id for sep in separators)
 
 
 def is_reserved_owner_name(name: str) -> bool:
     return name.casefold() == SHARED_TEMP_DIR
 
 
-def resolve_vault_dir(vaults_root: str, owner_username: str, vault_id: str) -> str:
+def resolve_vault_dir(vaults_root: str, owner_username: str, vault_id: str,
+                      refuse_trailing_space: bool = False) -> str:
     """The absolute folder of one owner's vault under vaults_root (data_dir/vaults). ValueError
     for a reserved owner name, a vault id that isn't one plain folder name, or a result that isn't
     a proper subfolder of the owner's folder -- a path-component check, not a string prefix
@@ -44,6 +50,10 @@ def resolve_vault_dir(vaults_root: str, owner_username: str, vault_id: str) -> s
         raise ValueError("Invalid owner")
     if not is_plain_vault_id(vault_id):
         raise ValueError("Invalid vault ID")
+    # Where the database compares the owner/vault key columns space-padded ('v' = 'v '), a name
+    # ending in a space would share rows with the one without it.
+    if refuse_trailing_space and (owner_username.endswith(" ") or vault_id.endswith(" ")):
+        raise ValueError("Invalid vault ID: ends in a space, which this server's database can't tell apart")
     owner_dir = os.path.abspath(os.path.join(vaults_root, owner_username))
     vault_path = os.path.abspath(os.path.join(owner_dir, vault_id))
     if vault_path == owner_dir or os.path.commonpath([owner_dir, vault_path]) != owner_dir:
@@ -157,3 +167,19 @@ def release_temp_path(temp_path: Optional[str]) -> None:
             os.rmdir(folder)
         except OSError:
             pass
+
+
+def unstorable_reason(repository, rel_path: str) -> Optional[str]:
+    """Why the database can't hold rel_path as a key, or None: one rule for the scan, Delta,
+    uploads, dedup, restores and the MCP tools. Space-padded comparison ('a.md' = 'a.md ') makes a
+    path ending in a space share a key with the one without it; a path longer than the path
+    columns hold (UTF-8 bytes, or characters for a VARCHAR column) is refused, never truncated."""
+    if getattr(repository, "pads_trailing_spaces", False) is True and rel_path.endswith(" "):
+        return "ends in a space, which this server's database can't tell apart"
+    limit = getattr(repository, "max_path_bytes", None)
+    if isinstance(limit, int) and len(rel_path.encode("utf-8")) > limit:
+        return f"is longer than this server's database can hold ({limit} bytes in UTF-8)"
+    chars = getattr(repository, "max_path_chars", None)
+    if isinstance(chars, int) and len(rel_path) > chars:
+        return f"is longer than this server's database can hold ({chars} characters)"
+    return None
