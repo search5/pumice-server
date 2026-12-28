@@ -89,7 +89,8 @@ def safe_rel_path(path: str) -> Optional[str]:
 def is_server_temp_dir(dir_path: str) -> bool:
     # Named by the server AND marked: a user folder that merely holds a file of the marker's name
     # (copied in from outside sync, say) is an ordinary folder.
-    return os.path.basename(dir_path).startswith(FALLBACK_TEMP_PREFIX) and os.path.isfile(os.path.join(dir_path, TEMP_DIR_MARKER))
+    # Any case: on a case-insensitive disk ".PUMICE-TMP-ab" is the same folder.
+    return os.path.basename(dir_path).casefold().startswith(FALLBACK_TEMP_PREFIX) and os.path.isfile(os.path.join(dir_path, TEMP_DIR_MARKER))
 
 
 def in_server_temp_dir(vault_path: str, rel_path: str) -> bool:

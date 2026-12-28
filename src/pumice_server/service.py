@@ -117,7 +117,8 @@ def _still_a_file(full_path: str) -> bool:
     # Gone only when it really is: not there, or now something other than a file. Any other error
     # (permissions, a network-mount blip) keeps it -- never a tombstone for every device.
     try:
-        return stat_module.S_ISREG(os.lstat(full_path).st_mode)  # a link, FIFO, folder: not a file
+        # Followed, as the walk does: a link to a file is a file; to a folder (or a FIFO), not.
+        return stat_module.S_ISREG(os.stat(full_path).st_mode)
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError:
@@ -187,6 +188,13 @@ class SyncServiceServicer:
 
         owner_hint = unquote(metadata.get('x-vault-owner', ''))
         return owner_hint if owner_hint else device["username"]
+
+    def _caller_username(self, context) -> str:
+        # The token's own user (not the vault owner a share resolves to); "" without a valid one.
+        auth = dict(context.invocation_metadata()).get('authorization', '')
+        token = auth[7:].strip() if auth.startswith('Bearer ') else auth.strip()
+        device = self.repository.get_device_token(token) if token else None
+        return device["username"] if device else ""
 
     def _get_vault_path(self, owner_username: str, vault_id: str) -> str:
         # One plain folder under the owner's (see vault_paths.resolve_vault_dir): not ".", "..", a
@@ -616,6 +624,10 @@ class SyncServiceServicer:
                         )
                 except Exception as history_err:
                     logger.error(f"Failed to record the deletion of {path} in history: {history_err}")
+                    try:
+                        os.remove(backup_file_path)  # no row points at it now
+                    except OSError:
+                        pass
 
         # Record the server metadata as deleted too
         meta = {
@@ -1218,7 +1230,7 @@ class SyncServiceServicer:
             logger.error(f"DownloadFiles ownership check failed for vault {vault_id}: {e}")
             return
 
-        if (any(part.startswith(FALLBACK_TEMP_PREFIX) for part in rel_path.split("/")[:-1])
+        if (any(part.casefold().startswith(FALLBACK_TEMP_PREFIX) for part in rel_path.split("/")[:-1])
                 and in_server_temp_dir(vault_path, rel_path)):
             return  # a file in a temp folder the server made (or its marker) is no vault file
         file_path = os.path.join(vault_path, rel_path)
@@ -1488,6 +1500,9 @@ class SyncServiceServicer:
         -- that's for a caller to handle (see ws_sync_resource.py's wiring)."""
         try:
             owner_username = self._verify_vault_access(request.vault_id, context)
+            if self._caller_username(context) != owner_username:
+                # A collaborator syncs a shared vault; only its owner can wipe it.
+                return wire_types.PurgeResponse(ok=False, error="Only the vault's owner can purge it")
             vault_path = self._get_vault_path(owner_username, request.vault_id)
 
             def purge_locked():
