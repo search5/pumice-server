@@ -382,7 +382,7 @@ def test_a_backup_copy_cut_short_is_removed_by_the_backup_itself(tmp_path, monke
         open(d, "wb").write(b"c")
         raise OSError("disk full")
 
-    monkeypatch.setattr(shutil, "copy2", half_copy)
+    monkeypatch.setattr(shutil, "copyfile", half_copy)
     with pytest.raises(OSError):
         service_mod._backup_file(str(src), str(dst))
     assert not dst.exists()
@@ -422,7 +422,9 @@ def test_a_backup_never_copies_over_a_name_already_taken(tmp_path):
     assert taken.read_text() == "an older version"
 
 
-def test_a_failed_upload_batch_leaves_no_backup(tmp_path, monkeypatch):
+def test_a_failed_upload_batch_keeps_its_backup(tmp_path, monkeypatch):
+    # (Round 45: the commit may have gone through though the call raised -- a row may point at
+    # it. An orphan is removed by a purge, with the vault's history folder.)
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
     before = set((tmp_path / "history").rglob("*.bak"))
@@ -436,8 +438,7 @@ def test_a_failed_upload_batch_leaves_no_backup(tmp_path, monkeypatch):
                                     __import__("hashlib").sha256(b"v2").hexdigest(), "dev", "user")
     except Exception:
         pass
-    assert set((tmp_path / "history").rglob("*.bak")) == before
-
+    assert len(set((tmp_path / "history").rglob("*.bak")) - before) == 1
 
 
 # Round 44 ─────────────────────────────────────────────────────────────────────────────────────
@@ -458,3 +459,62 @@ def test_an_mcp_backup_never_copies_over_a_name_already_taken(tmp_path, monkeypa
     with pytest.raises(FileExistsError):
         res._backup_vault_file("alice", "v", str(src))
     assert taken.read_text() == "an older version"
+
+
+
+# Round 45 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_purge_removes_backups_no_row_names(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    orphan = tmp_path / "history" / "alice" / "vault1" / "1_orphan.bak"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_text("a deleted note's only copy")
+    asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
+    assert not orphan.exists()
+
+
+def test_a_backup_copy_whose_metadata_cant_be_set_is_kept(tmp_path, monkeypatch):
+    import shutil
+    import pumice_server.service as service_mod
+    src = tmp_path / "a.md"
+    src.write_text("content")
+    dst = tmp_path / "a.bak"
+    monkeypatch.setattr(os, "link", lambda *a: (_ for _ in ()).throw(OSError("cross-device")))
+    monkeypatch.setattr(shutil, "copystat", lambda *a, **k: (_ for _ in ()).throw(PermissionError("no chmod")))
+    service_mod._backup_file(str(src), str(dst))
+    assert dst.read_text() == "content"
+
+
+def test_a_delete_of_a_file_it_cant_stat_is_refused(tmp_path, monkeypatch):
+    import hashlib
+    from test_service_conditional_delete import delta, tombstone
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    real_stat = os.stat
+
+    def stat(p, *a, **k):
+        if str(p) == str(note):
+            raise PermissionError("blip")
+        return real_stat(p, *a, **k)
+
+    real_walk = servicer._scan_walk
+    def walk(*a):
+        w = real_walk(*a)
+        monkeypatch.setattr(os, "stat", stat)
+        return w
+    servicer._scan_walk = walk
+    delta(servicer, [tombstone(base_hash=hashlib.sha256(b"server version").hexdigest())])
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert note.exists()
+    assert r.load_one("alice", "vault1", "note.md")["is_deleted"] is False
+
+
+def test_resaving_a_merge_base_refreshes_it(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b"{}", "a" * 64)
+    base = os.path.join(servicer._merge_base_dir("alice", "vault1", ".obsidian/bookmarks.json"), "a" * 64)
+    os.utime(base, (1, 1))
+    servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b"{}", "a" * 64)
+    assert os.path.getmtime(base) > 1000

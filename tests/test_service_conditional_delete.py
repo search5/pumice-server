@@ -510,9 +510,13 @@ def test_a_file_gone_right_after_the_recheck_doesnt_fail_the_delta(tmp_path, rep
     real_delete, real_stat = servicer._delete_on_server, service_module.os.stat
     real_exists = service_module.os.path.exists
 
+    seen = {"n": 0}
+
     def stat(p, *a, **k):
         if str(p).endswith("note.md"):
-            raise FileNotFoundError(p)
+            seen["n"] += 1
+            if seen["n"] > 1:  # there when the delete starts, gone right after the re-check
+                raise FileNotFoundError(p)
         return real_stat(p, *a, **k)
 
     def delete_while_the_file_vanishes(*args, **kwargs):
