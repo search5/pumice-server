@@ -100,6 +100,18 @@ def _upload_refusal(repository, vault_path: str, rel_path: str) -> Optional[str]
     return f"Invalid path: {reason}" if reason else None
 
 
+def _scan_excluded(rel_path: str) -> bool:
+    """Paths the scan never lists (the walk skips them). One a writer still stored keeps what's
+    known of it -- the walk not seeing it is no deletion (never a tombstone for every device)."""
+    parts = rel_path.split("/")
+    name = parts[-1]
+    if name.startswith("._") or ".git" in parts[:-1]:
+        return True
+    if rel_path in (".obsidian/workspace", ".obsidian/workspace.json", ".obsidian/workspace-mobile.json"):
+        return True
+    return any(rel_path.startswith(d + "/") for d in (".trash", ".obsidian/cache", ".obsidian/plugins/pumice"))
+
+
 def _meta_fields(meta: Optional[dict]) -> Optional[dict]:
     # The five FileMeta fields -- load_all() returns whole DB rows.
     if meta is None:
@@ -333,6 +345,9 @@ class SyncServiceServicer:
                     known = metadata_files.get(file_rel)
                     if known is not None:
                         current_files[file_rel] = _meta_fields(known)
+            for path, known in metadata_files.items():
+                if path not in current_files and _scan_excluded(path):
+                    current_files[path] = _meta_fields(known)
             for folder in unlisted:
                 if not folder:
                     continue
@@ -1149,7 +1164,7 @@ class SyncServiceServicer:
         write_lock = asyncio.Lock()
 
         async def stream_file(vault_id: str, rel_path: str) -> None:
-            if rel_path.startswith("..") or os.path.isabs(rel_path):
+            if rel_path is None:
                 return
             # Caps how many files are being streamed at once (see _download_semaphore) --
             # without this, a DownloadBatchRequest listing thousands of paths (a fresh vault's
@@ -1171,7 +1186,9 @@ class SyncServiceServicer:
         tasks = []
         vault_id = request.vault_id
         for path in request.paths:
-            rel_path = os.path.normpath(path).replace("\\", "/")
+            # The one path rule uploads, the scan and Delta use: "/" only (a backslash is part of
+            # a name on POSIX), and "..draft.md" is a name, not a way out.
+            rel_path = _safe_rel_path(path)
             tasks.append(asyncio.create_task(stream_file(vault_id, rel_path)))
 
         if tasks:
@@ -1469,6 +1486,11 @@ class SyncServiceServicer:
                                 logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
                         if os.path.exists(vault_path):
                             shutil.rmtree(vault_path)
+                        # Every bookmarks/community-plugins version kept as a merge base: the
+                        # vault's data too.
+                        merge_bases = os.path.join(self.data_dir, "merge_bases", owner_username, request.vault_id)
+                        if os.path.isdir(merge_bases):
+                            shutil.rmtree(merge_bases)
                     finally:
                         # Once it's done (or failed half way): a walk that began meanwhile saw the
                         # old count, so its save re-checks the files it found.
