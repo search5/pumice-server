@@ -120,14 +120,14 @@ def test_a_skipped_paths_row_is_kept_when_checking_it_errors(tmp_path, monkeypat
     servicer, note, _ = setup_vault(tmp_path, r)
     meta = {"path": ".trash/old.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
     r.save_one("alice", "vault1", ".trash/old.md", meta)
-    real_lstat = os.lstat
+    real_stat = os.stat
 
-    def lstat(p, *a, **k):
+    def stat(p, *a, **k):
         if str(p).endswith(".trash/old.md"):
             raise PermissionError("blip")
-        return real_lstat(p, *a, **k)
+        return real_stat(p, *a, **k)
 
-    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "stat", stat)
     servicer._scan_and_merge(str(note.parent), "alice", "vault1")
     assert r.load_one("alice", "vault1", ".trash/old.md")["is_deleted"] is False
 
@@ -175,3 +175,51 @@ def test_a_skipped_path_now_a_symlink_to_a_folder_is_tombstoned(tmp_path):
     os.symlink(tmp_path / "elsewhere", note.parent / ".trash" / "old.md")
     servicer._scan_and_merge(str(note.parent), "alice", "vault1")
     assert r.load_one("alice", "vault1", ".trash/old.md")["is_deleted"] is True
+
+
+# Round 38 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_skipped_path_that_links_to_a_file_is_kept(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    meta = {"path": ".obsidian/workspace.json", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "vault1", ".obsidian/workspace.json", meta)
+    (note.parent / ".obsidian").mkdir()
+    (tmp_path / "real.json").write_text("{}")
+    os.symlink(tmp_path / "real.json", note.parent / ".obsidian" / "workspace.json")
+    servicer._scan_and_merge(str(note.parent), "alice", "vault1")
+    assert r.load_one("alice", "vault1", ".obsidian/workspace.json")["is_deleted"] is False
+
+
+class _CollaboratorContext:
+    def invocation_metadata(self):
+        return [("authorization", "Bearer bobtok"), ("x-vault-owner", "alice")]
+
+    async def abort(self, code, details):
+        raise RuntimeError(details)
+
+
+def test_a_collaborator_cant_purge_the_owners_vault(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    r.create_device_token("bobtok", "bob", "bob-device", 0)
+    response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), _CollaboratorContext()))
+    assert response.ok is False
+    assert note.exists()
+    assert r.load_one("alice", "vault1", "note.md") is not None
+
+
+def test_the_owner_can_still_purge(tmp_path):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
+    assert response.ok is True
+    assert not note.exists()
+
+
+def test_downloads_refuse_a_temp_folder_named_in_another_case(tmp_path):
+    from pumice_server.vault_paths import is_server_temp_dir
+    d = tmp_path / ".PUMICE-TMP-ab"
+    d.mkdir()
+    (d / ".pumice-owned").write_text("")
+    assert is_server_temp_dir(str(d))
