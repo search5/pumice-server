@@ -352,11 +352,13 @@ def get_authenticated_user(request):
 # Helper that resolves a vault's absolute physical storage path. Nested under owner_username for
 # the same reason the DB tables are keyed by (owner_username, vault_id) now -- vault_id alone
 # ("Obsidian Vault" being Obsidian's own default name) isn't unique across accounts.
-def get_vault_path(data_dir: str, owner_username: str, vault_id: str) -> str:
+def get_vault_path(data_dir: str, owner_username: str, vault_id: str, repository=None) -> str:
     # The same rule as the sync service's (vault_paths.resolve_vault_dir): one plain folder under
-    # the owner's -- a string-prefix check let "../alice2/v" through for owner "alice".
+    # the owner's -- a string-prefix check let "../alice2/v" through for owner "alice" -- and, where
+    # the database compares owner/vault keys space-padded, no name ending in a space.
     from .vault_paths import resolve_vault_dir
-    return resolve_vault_dir(os.path.join(data_dir, "vaults"), owner_username, vault_id)
+    return resolve_vault_dir(os.path.join(data_dir, "vaults"), owner_username, vault_id,
+                             refuse_trailing_space=getattr(repository, "pads_key_spaces", False) is True)
 
 # Helper that resolves the publish metadata directory
 def get_publish_meta_dir(data_dir: str, owner_username: str, vault_id: str) -> str:
@@ -2602,7 +2604,7 @@ def publish_plugin_autofill_view(request):
             return {"suggestions": []}
 
         data_dir = request.registry.settings.get("data_dir")
-        vault_path = get_vault_path(data_dir, owner, vault_id)
+        vault_path = get_vault_path(data_dir, owner, vault_id, repository=request.repository)
         vault_files = read_vault_files(vault_path, paths)
 
         suggestions = suggest_plugin_autofill(plugin_id, vault_files)

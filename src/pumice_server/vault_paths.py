@@ -11,11 +11,14 @@ are swept by temp_gc.clean_temp_files.
 """
 
 import errno
+import logging
 import os
 import posixpath
 import secrets
 import tempfile
-from typing import Optional
+from typing import Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 SHARED_TEMP_DIR = ".pumice-tmp"
 # Name prefix of a fallback temp folder inside a destination on another device.
@@ -183,3 +186,38 @@ def unstorable_reason(repository, rel_path: str) -> Optional[str]:
     if isinstance(chars, int) and len(rel_path) > chars:
         return f"is longer than this server's database can hold ({chars} characters)"
     return None
+
+
+# The data_dir subfolders keyed by owner (data_dir/<top>/<owner>/...).
+OWNER_FOLDER_TOPS = ("vaults", "history", "merge_bases", "publish_meta", "published", "quartz_out")
+
+
+def _same_folder(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def rename_owner_folders(data_dir: str, changes: Dict[str, str]) -> None:
+    """After the database merged owner spellings ('Alice' -> 'alice', see the repository's
+    _merge_owner_spellings_mysql): each owner folder under data_dir follows. Where the target
+    spelling already exists too (a case-sensitive disk holding both), nothing is moved -- that
+    needs a person -- and the pair is logged as an error."""
+    for old, new in changes.items():
+        for top in OWNER_FOLDER_TOPS:
+            src = os.path.join(data_dir, top, old)
+            dst = os.path.join(data_dir, top, new)
+            if not os.path.isdir(src):
+                continue
+            if _same_folder(src, dst):
+                # A case-insensitive disk: one folder; only its spelling changes.
+                tmp = os.path.join(data_dir, top, f".rename-{secrets.token_hex(4)}")
+                os.rename(src, tmp)
+                os.rename(tmp, dst)
+                continue
+            if os.path.exists(dst):
+                logger.error(f"Both {src} and {dst} exist: not merged -- move the contents by hand")
+                continue
+            os.rename(src, dst)
+            logger.info(f"Renamed {src} to {dst} (owner spelling merged)")

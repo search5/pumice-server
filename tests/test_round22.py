@@ -7,7 +7,7 @@
 3. SQLite enforces no VARCHAR length: no path length limit there.
 4. On POSIX a backslash is an ordinary vault-name character.
 5. Upload refusals name the real reason.
-6. device_tokens spelled differently from the users row are canonicalized (startup + lookup).
+6. (Superseded by round 23: owner spellings are merged once on MySQL/MariaDB only.)
 """
 
 import hashlib
@@ -160,37 +160,6 @@ def test_an_upload_refusal_says_why(tmp_path, repo):  # noqa: F811
 
 
 # ─── 6. device_tokens spelling ───────────────────────────────────────────────────────────────
-
-def test_startup_canonicalizes_device_token_usernames(repo):  # noqa: F811
-    repo.create_user("alice", "x")
-    repo.create_device_token("tok", "Alice", "dev", 0)  # made before canonical-username login
-    repo._canonicalize_device_token_usernames()
-    # The stored row itself (the lookup fallback would hide a missing startup pass).
-    with repo.engine.connect() as conn:
-        stored = conn.execute(text("SELECT username FROM device_tokens WHERE token = 'tok'")).scalar()
-    assert stored == "alice"
-
-
-def test_token_lookup_canonicalizes_too(repo):  # noqa: F811
-    repo.create_user("alice", "x")
-    repo.create_device_token("tok", "ALICE", "dev", 0)
-    assert repo.get_device_token("tok")["username"] == "alice"
-
-
-def test_an_ambiguous_spelling_is_left_alone(repo):  # noqa: F811
-    if repo.engine.dialect.name in ("mysql", "mariadb"):
-        pytest.skip("a case-insensitive users.username can't hold two spellings of one name")
-    # Two users differing only in case (a case-sensitive database): no guessing.
-    repo.create_user("alice", "x")
-    repo.create_user("Alice", "y")
-    repo.create_device_token("tok", "ALICE", "dev", 0)
-    repo._canonicalize_device_token_usernames()
-    assert repo.get_device_token("tok")["username"] == "ALICE"
-
-
-def test_init_db_runs_the_token_canonicalization(monkeypatch):
-    called = []
-    monkeypatch.setattr(SqlAlchemyMetadataRepository, "_canonicalize_device_token_usernames",
-                        lambda self: called.append(1))
-    SqlAlchemyMetadataRepository("sqlite:///:memory:")
-    assert called == [1]
+# Replaced in round 23: no runtime/token-only canonicalization (an exact database keeps 'Bob' and
+# 'bob' apart); MySQL/MariaDB merge owner spellings once, before the key conversion -- see
+# test_round23.py.

@@ -73,9 +73,11 @@ def test_every_primary_key_and_index_fits_innodbs_limit(repo):
         if table.primary_key.columns:
             groups.append(("PRIMARY", list(table.primary_key.columns)))
         for ix in table.indexes:
-            groups.append((ix.name, list(ix.columns)))
-        for name, cols in groups:
-            width = sum(_mysql_width(c) for c in cols)
+            groups.append((ix.name, list(ix.columns), ix.dialect_options["mysql"]["length"] or {}))
+        for name, cols, *prefix in groups:
+            prefix = prefix[0] if prefix else {}
+            # A prefix index counts its prefix (utf8mb4: 4 bytes a character), not the column.
+            width = sum(4 * prefix[c.name] if c.name in prefix else _mysql_width(c) for c in cols)
             assert width <= MYSQL_INDEX_LIMIT_BYTES, f"{table.name}.{name}: {width} bytes"
             checked += 1
     assert checked > 10
@@ -225,7 +227,8 @@ def test_utf8_varchar_columns_become_varbinary_with_their_nullability(repo):
     assert any(f"MODIFY COLUMN `related_path` VARBINARY({PATH_BYTES}) NULL" in a for a in alters)
     assert any(f"MODIFY COLUMN `vault_id` VARBINARY({VAULT_ID_BYTES}) NOT NULL" in a for a in alters)
     assert any(f"MODIFY COLUMN `owner_username` VARBINARY({OWNER_BYTES}) NOT NULL" in a for a in alters)
-    assert any("MODIFY COLUMN `permalink` VARBINARY(" in a for a in alters)  # an index member, converted too
+    assert any("MODIFY COLUMN `plugin_id` VARBINARY(" in a for a in alters)  # an index member, converted too
+    assert not any("`permalink` VARBINARY(" in a for a in alters)  # a user-typed key: stays a VARCHAR
     assert set(state) == {(t, c) for t, c, _ in KEY_COLUMNS}  # the verdict covers key columns only
     assert all(s == (True, False) for s in state.values())
 
@@ -318,8 +321,7 @@ def test_path_limits_come_from_the_actual_columns(repo):
 
 def test_the_extra_index_members_are_varbinary_on_mysql_only(repo):
     from sqlalchemy.dialects import postgresql
-    my = _line(_ddl(repo, "published_files"), "permalink")
-    assert f"VARBINARY({PATH_BYTES})" in my, my
+    # (permalink is the exception: a user-typed key, kept as a case-insensitive VARCHAR -- test_round23.)
     assert "VARBINARY(255)" in _line(_ddl(repo, "plugin_config"), "entry_id")
     pg = str(CreateTable(repo._published_files).compile(dialect=postgresql.dialect()))
     line = _line(pg, "permalink")
