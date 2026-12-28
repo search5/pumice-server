@@ -99,6 +99,11 @@ class WsServicerContext:
 # left. See llm-wiki/ in this repo for the per-method conversion log.
 
 
+def _str_or_empty(value) -> str:
+    # A hash is a string; anything else (a buggy client's list, say) is no hash.
+    return value if isinstance(value, str) else ""
+
+
 def _file_meta_from_dict(d: dict) -> "wire_types.FileMeta":
     return wire_types.FileMeta(
         path=d.get("path", ""),
@@ -106,8 +111,8 @@ def _file_meta_from_dict(d: dict) -> "wire_types.FileMeta":
         size_bytes=d.get("sizeBytes", 0),
         content_hash=d.get("contentHash", ""),
         is_deleted=d.get("isDeleted", False),
-        base_hash=d.get("baseHash", "") or "",
-        local_hash=d.get("localHash", "") or "",
+        base_hash=_str_or_empty(d.get("baseHash")),
+        local_hash=_str_or_empty(d.get("localHash")),
     )
 
 

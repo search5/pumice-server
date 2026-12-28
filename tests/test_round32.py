@@ -258,3 +258,71 @@ def test_a_delete_whose_history_fails_keeps_the_backup(tmp_path, monkeypatch):
         pass
     assert not note.exists()
     assert set((tmp_path / "history").rglob("*.bak")) - before  # its last version, kept
+
+
+# Round 40 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_delete_whose_backup_fails_is_refused(tmp_path, monkeypatch):
+    import hashlib
+    import pumice_server.service as service_mod
+    from test_service_conditional_delete import delta, tombstone
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+
+    def no_backup(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service_mod, "_backup_file", no_backup)
+    delta(servicer, [tombstone(base_hash=hashlib.sha256(b"server version").hexdigest())])
+    assert note.exists()
+    assert r.load_one("alice", "vault1", "note.md")["is_deleted"] is False
+
+
+def test_a_merge_base_is_never_left_cut_short(tmp_path, monkeypatch):
+    import builtins
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    real_open = builtins.open
+
+    class Short:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+        def write(self, data):
+            self.f.write(data[:1])
+            raise OSError("disk full")
+
+    def opener(path, mode="r", *a, **k):
+        f = real_open(path, mode, *a, **k)
+        return Short(f) if "merge_bases" in str(path) and "w" in mode else f
+
+    monkeypatch.setattr(builtins, "open", opener)
+    servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b'{"items":[]}', "h1")
+    monkeypatch.setattr(builtins, "open", real_open)
+    base = os.path.join(servicer._merge_base_dir("alice", "vault1", ".obsidian/bookmarks.json"), "h1")
+    assert not os.path.exists(base)
+    servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b'{"items":[]}', "h1")
+    assert open(base, "rb").read() == b'{"items":[]}'
+
+
+def test_a_download_sends_no_header_for_a_file_it_cant_open(tmp_path):
+    make_vault(tmp_path, files={"a.md": b"x"})
+    (tmp_path / "vaults" / "alice" / "vault1" / "dir.md").mkdir() if (tmp_path / "vaults" / "alice").exists() else None
+    servicer = SyncServiceServicer(data_dir=str(tmp_path), repository=FakeRepository())
+    context = FakeContext()
+    asyncio.run(servicer.DownloadFiles(wire_types.DownloadBatchRequest(
+        vault_id="vault1", paths=["gone.md", "a.md"]), context))
+    headers = {m.header.path for m in context.written if m.header is not None}
+    assert headers == {"a.md"}
+
+
+def test_a_non_string_hash_is_no_hash():
+    from pumice_server.ws_sync_resource import _file_meta_from_dict
+    m = _file_meta_from_dict({"path": "a.md", "isDeleted": True, "baseHash": ["x"], "localHash": {"a": 1}})
+    assert m.base_hash == "" and m.local_hash == ""

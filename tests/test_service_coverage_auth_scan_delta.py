@@ -345,7 +345,7 @@ def test_delete_on_server_without_old_meta_falls_back_to_stat_and_hash(tmp_path,
     assert version_row["size_bytes"] == len("content")
 
 
-def test_delete_on_server_still_deletes_file_when_backup_fails(tmp_path, repo, monkeypatch):
+def test_delete_on_server_refuses_when_its_backup_fails(tmp_path, repo, monkeypatch):
     servicer = make_servicer(tmp_path, repo)
     vault_path = tmp_path / "vaults" / "alice" / "vault1"
     vault_path.mkdir(parents=True)
@@ -357,17 +357,16 @@ def test_delete_on_server_still_deletes_file_when_backup_fails(tmp_path, repo, m
 
     monkeypatch.setattr(service_mod, "_backup_file", raising_backup)
 
-    meta = servicer._delete_on_server(
+    servicer._delete_on_server(
         str(vault_path), "alice", "vault1", "note.md", None,
         c_time=10, s_time=20, device_name="dev1", user_name="user1",
     )
 
-    # The backup failure (caught by its own inner try/except) never blocks the actual delete
-    # or the tombstone that follows.
-    assert not file_path.exists()
-    assert meta["is_deleted"] is True
+    # Round 40: without its backup the delete would leave no copy anywhere, so it's refused --
+    # the file stays and no tombstone is written.
+    assert file_path.exists()
     stored = repo.load_one("alice", "vault1", "note.md")
-    assert stored["is_deleted"] is True
+    assert stored is None or stored["is_deleted"] is False
     # No history rows since the backup step raised before add_history ran.
     assert repo.get_history("alice", "vault1", "note.md") == []
 

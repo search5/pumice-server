@@ -113,6 +113,15 @@ def _scan_excluded(rel_path: str) -> bool:
     return any(rel_path.startswith(d + "/") for d in (".trash", ".obsidian/cache", ".obsidian/plugins/pumice"))
 
 
+def _sha256_of_open_file(f) -> str:
+    # The open file's own bytes (then back to its start for streaming).
+    h = hashlib.sha256()
+    for block in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(block)
+    f.seek(0)
+    return h.hexdigest()
+
+
 def _still_a_file(full_path: str) -> bool:
     # Gone only when it really is: not there, or now something other than a file. Any other error
     # (permissions, a network-mount blip) keeps it -- never a tombstone for every device.
@@ -573,7 +582,10 @@ class SyncServiceServicer:
                 _backup_file(file_path, backup_file_path)
                 backup = (old_mtime, old_size, old_hash, timestamp, backup_file_path)
             except Exception as backup_err:
-                logger.error(f"Failed to create backup before deletion: {backup_err}")
+                # Without its backup the delete would leave no copy anywhere: refused, so the
+                # client gets the file back (and can delete it again once the backup works).
+                logger.error(f"Failed to create backup before deletion of {path}, delete refused: {backup_err}")
+                return {"refused": True, "current": old_meta}
 
             try:
                 os.remove(file_path)
@@ -925,8 +937,16 @@ class SyncServiceServicer:
             os.makedirs(base_dir, exist_ok=True)
             target = os.path.join(base_dir, content_hash)
             if not os.path.exists(target):
-                with open(target, "wb") as f:
-                    f.write(data)
+                # Whole or not at all: a cut-short base would read as empty and bring back
+                # every entry a device deleted.
+                partial = f"{target}.{secrets.token_hex(4)}.part"
+                try:
+                    with open(partial, "wb") as f:
+                        f.write(data)
+                    os.replace(partial, target)
+                finally:
+                    if os.path.exists(partial):
+                        os.remove(partial)
             versions = sorted((os.path.join(base_dir, n) for n in os.listdir(base_dir)), key=os.path.getmtime)
             cutoff = time.time() - MERGE_BASE_RETENTION_SECONDS
             for old in versions[:-50]:
@@ -1232,10 +1252,22 @@ class SyncServiceServicer:
         file_path = os.path.join(vault_path, rel_path)
         file_meta = self.repository.load_one(owner_username, vault_id, rel_path)
 
-        if not os.path.exists(file_path) or (file_meta and file_meta.get("is_deleted")):
+        if file_meta and file_meta.get("is_deleted"):
             return
+        # Opened first, before any frame goes out: a file deleted or replaced meanwhile is either
+        # not sent at all or sent whole as the one opened -- its header's size and mtime come from
+        # this open file, never from an earlier stat of a path that has changed since.
+        try:
+            f = await asyncio.to_thread(open, file_path, 'rb')
+        except OSError:
+            return  # gone, or not a file
+        try:
+            await self._stream_open_file(f, vault_id, rel_path, file_meta, context, write_lock, chunk_size)
+        finally:
+            f.close()
 
-        stat = os.stat(file_path)
+    async def _stream_open_file(self, f, vault_id, rel_path, file_meta, context, write_lock, chunk_size):
+        stat = os.fstat(f.fileno())
         mtime_ms = int(stat.st_mtime * 1000)
         total_bytes = stat.st_size
         if file_meta:
@@ -1243,7 +1275,7 @@ class SyncServiceServicer:
         else:
             # Rare fallback path (no metadata row yet) — hashing can be slow for large
             # files, so keep it off the event loop.
-            content_hash = await asyncio.to_thread(calculate_sha256, file_path)
+            content_hash = await asyncio.to_thread(_sha256_of_open_file, f)
 
         # Held for this file's *entire* header-through-eof emission, not re-acquired per chunk --
         # concurrent tasks for other paths in the same DownloadFiles batch (see below) would
@@ -1264,20 +1296,16 @@ class SyncServiceServicer:
             sequence = 0
             # Blocking file I/O is offloaded to a worker thread so reading one file doesn't
             # stall the event loop (and therefore every other concurrent download/RPC).
-            f = await asyncio.to_thread(open, file_path, 'rb')
-            try:
-                while True:
-                    data = await asyncio.to_thread(f.read, chunk_size)
-                    if not data:
-                        break
-                    await context.write(wire_types.FileChunk(data=wire_types.ChunkData(
-                        path=rel_path,
-                        sequence=sequence,
-                        data=data,
-                    )))
-                    sequence += 1
-            finally:
-                f.close()
+            while True:
+                data = await asyncio.to_thread(f.read, chunk_size)
+                if not data:
+                    break
+                await context.write(wire_types.FileChunk(data=wire_types.ChunkData(
+                    path=rel_path,
+                    sequence=sequence,
+                    data=data,
+                )))
+                sequence += 1
 
             await context.write(wire_types.FileChunk(eof=wire_types.ChunkEOF(
                 path=rel_path,
