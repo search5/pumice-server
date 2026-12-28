@@ -2,8 +2,10 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 import json
 import logging
+import threading
 import time
 import uuid
+import weakref
 from typing import Callable, Dict, Any, Optional
 
 from sqlalchemy import (
@@ -13,6 +15,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects import postgresql as pg_types
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.engine import Connection
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
 
@@ -453,6 +456,74 @@ def _as_text(value):
     return value
 
 
+class _ConnectionHold:
+    """Reentrant hold on SQLite's one shared DBAPI connection: the holding thread may connect
+    again (nested connects); other threads wait. Released by count, not by owner: a Connection
+    nobody closed is released when it's garbage-collected, which can happen on any thread."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._owner = None
+        self._count = 0
+
+    def acquire(self):
+        me = threading.get_ident()
+        with self._cond:
+            while self._count and self._owner != me:
+                self._cond.wait()
+            self._owner = me
+            self._count += 1
+
+    def release(self):
+        with self._cond:
+            if self._count:
+                self._count -= 1
+            if not self._count:
+                self._owner = None
+                self._cond.notify_all()
+
+
+class _HeldConnection(Connection):
+    """A Connection that holds its engine's _ConnectionHold from creation until it's closed."""
+
+    def __init__(self, engine, *args, **kwargs):
+        hold = engine._pumice_hold
+        hold.acquire()
+        self.__dict__["_pumice_release"] = release = _once(hold.release)
+        try:
+            super().__init__(engine, *args, **kwargs)
+        except BaseException:
+            release()
+            raise
+        weakref.finalize(self, release)
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self.__dict__["_pumice_release"]()
+
+
+def _once(fn):
+    done = []
+
+    def call():
+        if not done:
+            done.append(True)
+            fn()
+    return call
+
+
+def _serialize_sqlite_connection(engine) -> None:
+    """SQLite runs on one DBAPI connection shared by every thread (StaticPool): two threads' work
+    on it would interleave in one transaction -- one's commit committing the other's half-written
+    batch, the other's rollback (a read's close is one too) undoing it. So each Connection holds it
+    from connect to close: reads included. engine.begin(), create_all() and inspect() all go
+    through engine.connect(), which builds the engine's connection class."""
+    engine._pumice_hold = _ConnectionHold()
+    engine._connection_cls = _HeldConnection
+
+
 class SqlAlchemyMetadataRepository(MetadataRepository):
     def __init__(self, connection_url: str):
         dialect = connection_url.split("://")[0].split("+")[0]
@@ -463,6 +534,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 connect_args={"check_same_thread": False},
                 poolclass=StaticPool,
             )
+            _serialize_sqlite_connection(self.engine)
         else:
             self.engine = create_engine(
                 connection_url,
@@ -507,16 +579,19 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         if self._dialect_name == "sqlite":
             return  # BINARY comparison is SQLite's default
         with self.engine.connect() as conn:
-            problems = self._key_column_problems(conn, self._dialect_name)
+            existing = set(inspect(conn).get_table_names()) if self._dialect_name == "cubrid" else None
+            problems = self._key_column_problems(conn, self._dialect_name, existing)
         if problems:
             message = (f"Key columns don't match this version's schema: {', '.join(problems)}. "
                        + self._UPGRADE_PROCEDURE)
             logger.error(message)
             raise SchemaUpgradeRequired(message)
 
-    def _key_column_problems(self, conn, dialect_name: str) -> list:
+    def _key_column_problems(self, conn, dialect_name: str, existing_tables=None) -> list:
         """Each key column that doesn't compare the way this version's schema does, as
-        "table.column (what it is)". Reads the catalog only."""
+        "table.column (what it is)". Reads the catalog only. A table that doesn't exist yet is
+        skipped: PG's to_regclass and MySQL's information_schema just find nothing; CUBRID's SHOW
+        would fail, so it's given `existing_tables` (None: every key table is there)."""
         problems = []
         if dialect_name == "postgresql":
             # Before PostgreSQL 12 every collation is deterministic (and collisdeterministic doesn't
@@ -534,6 +609,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                     problems.append(f"{table}.{column} (collation {row[0]})")
         elif dialect_name == "cubrid":
             for table in dict.fromkeys(t for t, _, _ in KEY_COLUMNS):
+                if existing_tables is not None and table not in existing_tables:
+                    continue
                 wanted = {c for t, c, _ in KEY_COLUMNS if t == table}
                 for row in conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall():
                     if row[0] in wanted and row[2] != _CUBRID_EXACT_COLLATION:  # Field, Type, Collation
@@ -835,6 +912,10 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # need to be dropped and recreated (their primary key changed shape), so create_all() has
         # to happen first to guarantee file_history and the other untouched tables exist, and the
         # migration step below handles file_metadata/published_files on its own.
+        # First, read-only: an older database whose key columns don't compare exactly is refused
+        # (upgrade by backup and reload) before anything here creates, alters or migrates a table
+        # in it. Tables that don't exist yet are skipped (a fresh install, or a newer table).
+        self._check_key_columns()
         self._meta.create_all(self.engine)
         # Safely backfill new columns (deleted, related_path) onto a pre-existing file_history table.
         # The column type name isn't hardcoded — it's obtained from SQLAlchemy's type compiler per
@@ -866,9 +947,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
         self._migrate_to_owner_scoped_schema()
         self._migrate_plugin_enablement_to_vault_scoped_schema()
-        # create_all() doesn't change an existing table: an older database whose key columns don't
-        # compare exactly is refused here (upgrade by backup and reload), never converted.
-        self._check_key_columns()
         # create_all() doesn't add an index to a table that already exists.
         try:
             # On a fresh install create_all() above already built it (an empty table). On an

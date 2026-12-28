@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import os
+import weakref
 import shutil
 import uuid
 import html as html_module
@@ -173,15 +174,34 @@ from pyramid.security import NO_PERMISSION_REQUIRED
 from pyramid.view import forbidden_view_config
 from pyramid.httpexceptions import HTTPForbidden, HTTPFound, HTTPMovedPermanently, HTTPNotFound
 
+# repository -> {ADMIN_USER: the admin's spelling}: looked up once (main.py primes it at startup),
+# not on every authenticated request. Weak keys: an id() could be reused by a later repository.
+_ADMIN_SPELLING = weakref.WeakKeyDictionary()
+
+
 def _admin_username(repository) -> Optional[str]:
     """The env-configured admin's owner spelling: the users row's when one matches ADMIN_USER (a
     case-insensitive users table can hold it as 'admin' for ADMIN_USER='Admin'), else ADMIN_USER
-    itself. Tokens are issued, and the admin recognized, under this one spelling."""
+    itself. Tokens are issued, and the admin recognized, under this one spelling -- every admin
+    comparison goes through here. Cached once a users row is found (before the row exists, e.g.
+    the very first start, it's looked up again next time)."""
     admin_user = os.getenv("ADMIN_USER")
     if not admin_user:
         return None
-    row = repository.get_user_by_username(admin_user) if repository is not None else None
-    return row["username"] if row else admin_user
+    if repository is None:
+        return admin_user
+    try:
+        cache = _ADMIN_SPELLING.setdefault(repository, {})
+    except TypeError:  # not weak-referenceable: just look it up
+        cache = {}
+    cached = cache.get(admin_user)
+    if cached is not None:
+        return cached
+    row = repository.get_user_by_username(admin_user)
+    if not row:
+        return admin_user
+    cache[admin_user] = row["username"]
+    return row["username"]
 
 
 class DeviceTokenSecurityPolicy:
@@ -2722,7 +2742,7 @@ def user_profile_update_view(request):
     username = request.identity["username"]
     
     # Block the env-var admin from editing their profile directly
-    admin_user = os.getenv("ADMIN_USER") or "admin"
+    admin_user = _admin_username(request.repository) or "admin"
     if username == admin_user:
         return Response(status=400, body=json.dumps({"error": "Cannot update default system administrator profiles from the UI."}).encode("utf-8"), content_type="application/json")
         

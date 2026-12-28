@@ -800,12 +800,12 @@ class SyncServiceServicer:
 
         # Never asked for as an upload: a path any writer would refuse (not in normal form, inside a
         # server temp dir or the marker itself, or one the store can't hold) -- reported instead.
-        def uploadable(p: str) -> bool:
-            return _upload_refusal(self.repository, vault_path, p) is None
+        # Once per path, and off the event loop (it stats the disk and may ask the store).
+        def split_uploadable(paths):
+            refused = {p for p in paths if _upload_refusal(self.repository, vault_path, p) is not None}
+            return [p for p in paths if p not in refused], [p for p in paths if p in refused]
 
-        rejected_paths = [p for p in need_upload if not uploadable(p)]
-        if rejected_paths:
-            need_upload = [p for p in need_upload if uploadable(p)]
+        need_upload, rejected_paths = await asyncio.to_thread(split_uploadable, need_upload)
         return wire_types.DeltaResponse(
             rejected_paths=rejected_paths,
             need_upload=need_upload,
@@ -912,7 +912,11 @@ class SyncServiceServicer:
         differs from it, the two are merged instead of the older one being overwritten."""
         # Refused, not rewritten, when not in normal form: stored under another key than the
         # client's, the file would upload and download again on every sync.
-        refusal = _upload_refusal(self.repository, self._get_vault_path(owner_username, vault_id), rel_path)
+        try:
+            vault_path = self._get_vault_path(owner_username, vault_id)
+        except ValueError as e:  # an invalid vault id: refused like any other bad request
+            return False, str(e)
+        refusal = _upload_refusal(self.repository, vault_path, rel_path)
         if refusal:
             return False, refusal
         calculated_hash = hashlib.sha256(data).hexdigest()
@@ -1013,7 +1017,11 @@ class SyncServiceServicer:
         # The source's lock too, and it's re-checked under it: an upload or delete of the source
         # since the lookup would give the new path other content than its recorded hash. False:
         # not deduplicated -- the caller asks for the bytes instead.
-        if _upload_refusal(self.repository, self._get_vault_path(owner_username, vault_id), rel_path):
+        try:
+            vault_path = self._get_vault_path(owner_username, vault_id)
+        except ValueError:  # an invalid vault id: not deduplicated
+            return False
+        if _upload_refusal(self.repository, vault_path, rel_path):
             return False
         with path_locks.path_lock(owner_username, vault_id, rel_path, source_meta["path"]):
             current = self.repository.load_one(owner_username, vault_id, source_meta["path"])

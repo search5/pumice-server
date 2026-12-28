@@ -118,7 +118,7 @@ def test_the_check_is_read_only(repo):
 
 def test_a_mismatch_refuses_to_start_naming_the_columns_and_the_procedure(repo, monkeypatch, caplog):
     monkeypatch.setattr(repo, "_dialect_name", "postgresql")
-    monkeypatch.setattr(repo, "_key_column_problems", lambda conn, d: ["file_metadata.path (collation ci_icu)"])
+    monkeypatch.setattr(repo, "_key_column_problems", lambda conn, d, existing=None: ["file_metadata.path (collation ci_icu)"])
     with caplog.at_level("ERROR"):
         with pytest.raises(SchemaUpgradeRequired) as err:
             repo._check_key_columns()
@@ -130,14 +130,14 @@ def test_a_mismatch_refuses_to_start_naming_the_columns_and_the_procedure(repo, 
 
 def test_a_matching_schema_starts(repo, monkeypatch):
     monkeypatch.setattr(repo, "_dialect_name", "postgresql")
-    monkeypatch.setattr(repo, "_key_column_problems", lambda conn, d: [])
+    monkeypatch.setattr(repo, "_key_column_problems", lambda conn, d, existing=None: [])
     repo._check_key_columns()  # no exception
 
 
 def test_sqlite_has_nothing_to_check(repo, monkeypatch):
     monkeypatch.setattr(repo, "_dialect_name", "sqlite")
     called = []
-    monkeypatch.setattr(repo, "_key_column_problems", lambda conn, d: called.append(d) or [])
+    monkeypatch.setattr(repo, "_key_column_problems", lambda conn, d, existing=None: called.append(d) or [])
     repo._check_key_columns()
     assert called == []
 
