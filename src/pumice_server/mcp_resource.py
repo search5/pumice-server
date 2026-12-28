@@ -36,6 +36,7 @@ from .mcp_tool_registry import TOOL_DESCRIPTIONS, TOOL_SCHEMAS, dispatch_tool_ca
 from . import mcp_tools
 from . import vault_slots
 from .mcp_tools import ToolError, resolve_vault_file_path
+from .service import _copy_whole
 from .vault_paths import replace_into, writable_target
 from .request_auth import StreamingAuthError, resolve_owner_username
 
@@ -302,7 +303,7 @@ class McpResource(Resource):
         try:
             os.link(source_path, backup_file_path)
         except OSError:
-            shutil.copy2(source_path, backup_file_path)
+            _copy_whole(source_path, backup_file_path)  # a copy cut short is removed
         return backup_file_path
 
     def _delete_vault_file(self, owner_username: str, vault_id: str, path: str) -> dict:
