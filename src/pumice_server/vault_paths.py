@@ -33,7 +33,7 @@ def is_plain_vault_id(vault_id: str) -> bool:
     path separator of this OS (which would reach another owner's vaults). On POSIX a backslash
     is an ordinary name character (as in file paths, see safe_rel_path); on Windows it's the
     separator."""
-    if not isinstance(vault_id, str) or vault_id in ("", ".", ".."):
+    if not isinstance(vault_id, str) or vault_id in ("", ".", "..") or "\x00" in vault_id:
         return False
     separators = {"/", os.sep} | ({os.altsep} if os.altsep else set())
     return not any(sep in vault_id for sep in separators)
