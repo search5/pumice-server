@@ -667,7 +667,8 @@ def test_a_purge_between_the_walk_and_the_save_leaves_no_rows_for_the_files_it_r
 
     def load_all(*args):
         calls["n"] += 1
-        if calls["n"] == 2:  # the purge ran to completion after the walk
+        if calls["n"] == 2:  # the purge ran to completion after the walk (as PurgeVault does it)
+            servicer._purge_generation[("alice", "vault1")] = servicer._purge_generation.get(("alice", "vault1"), 0) + 1
             repo.purge_vault("alice", "vault1")
             shutil.rmtree(note.parent)
         return real_load_all(*args)
