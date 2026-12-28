@@ -518,3 +518,74 @@ def test_resaving_a_merge_base_refreshes_it(tmp_path):
     os.utime(base, (1, 1))
     servicer._save_merge_base("alice", "vault1", ".obsidian/bookmarks.json", b"{}", "a" * 64)
     assert os.path.getmtime(base) > 1000
+
+
+# Round 46 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_first_scan_backups_are_kept_once_their_commit_may_have_gone_through(tmp_path, monkeypatch):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    (note.parent / "fresh.md").write_text("new")
+    walk = servicer._scan_walk(str(note.parent), "alice", "vault1")
+    backups = [e[4] for e in walk[2]]
+    assert backups
+    real_batch = r.batch
+
+    class CommitLost:
+        def __enter__(self):
+            self._cm = real_batch()
+            return self._cm.__enter__()
+
+        def __exit__(self, *a):
+            self._cm.__exit__(*a)
+            raise RuntimeError("connection lost on the commit's reply")
+
+    monkeypatch.setattr(r, "batch", CommitLost)
+    try:
+        servicer._scan_save(str(note.parent), "alice", "vault1", walk)
+    except RuntimeError:
+        pass
+    servicer._discard_first_scan(walk)
+    assert all(os.path.exists(b) for b in backups)
+
+
+def test_a_vault_sharing_its_folder_with_another_isnt_purged(tmp_path, monkeypatch):
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    meta = {"path": "x.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
+    r.save_one("alice", "Vault1", "x.md", meta)
+    real_samefile = os.path.samefile
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: a.lower() == b.lower() or real_samefile(a, b))
+    response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
+    assert response.ok is False
+    assert note.exists()
+
+
+def test_mcp_doesnt_delete_a_note_it_cant_stat(tmp_path, monkeypatch):
+    import pytest
+    from pumice_server.mcp_resource import McpResource
+    from pumice_server.mcp_tools import ToolError
+    (tmp_path / "vaults" / "alice" / "v").mkdir(parents=True)
+    note = tmp_path / "vaults" / "alice" / "v" / "a.md"
+    note.write_text("x")
+    res = McpResource(_repo(), str(tmp_path))
+    real_stat = os.stat
+
+    def stat(p, *a, **k):
+        if str(p) == str(note):
+            raise PermissionError("blip")
+        return real_stat(p, *a, **k)
+
+    monkeypatch.setattr(os, "stat", stat)
+    with pytest.raises(ToolError):
+        res._delete_vault_file("alice", "v", "a.md")
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert note.exists()
+
+
+def test_a_non_string_device_name_is_stored_as_text():
+    r = _repo()
+    r.add_history(owner_username="alice", vault_id="v", path="a.md", modified_at_ms=1, size_bytes=1,
+                  content_hash="h", backup_file_path="/b", device_name=12345, user_name=None)
+    [row] = r.get_history("alice", "v", "a.md")
+    assert row["device_name"] == "12345" and row["user_name"] == ""

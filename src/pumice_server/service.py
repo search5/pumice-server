@@ -223,6 +223,23 @@ class SyncServiceServicer:
         owner_hint = unquote(metadata.get('x-vault-owner', ''))
         return (owner_hint if owner_hint else device["username"]), device["username"]
 
+    def _same_folder_vault(self, owner_username: str, vault_id: str) -> Optional[str]:
+        # Another vault of the owner whose folder is this one's (ids differing only in case, on a
+        # case-insensitive disk), or None.
+        mine = os.path.join(self.vaults_dir, owner_username, vault_id)
+        for other in self.repository.owner_vault_ids(owner_username):
+            if other == vault_id or other.casefold() != vault_id.casefold():
+                continue
+            theirs = os.path.join(self.vaults_dir, owner_username, other)
+            for a, b in ((mine, theirs), (os.path.join(self.data_dir, "history", owner_username, vault_id),
+                                          os.path.join(self.data_dir, "history", owner_username, other))):
+                try:
+                    if os.path.samefile(a, b):
+                        return other
+                except OSError:
+                    pass
+        return None
+
     def _get_vault_path(self, owner_username: str, vault_id: str) -> str:
         # One plain folder under the owner's (see vault_paths.resolve_vault_dir): not ".", "..", a
         # separator, or empty, never the shared temp dir's name as an owner.
@@ -427,8 +444,13 @@ class SyncServiceServicer:
                                    first_scan: list) -> None:
         if not first_scan:
             return
+        # Taken off the list before the commit: once it may have gone through (a connection lost
+        # on its reply), the backups may have rows -- kept, never discarded; an orphan is a
+        # purge's to remove.
+        entries = list(first_scan)
+        first_scan.clear()
         with self.repository.batch() as batch:
-            for file_rel, mtime_ms, size, content_hash, backup_file_path in first_scan:
+            for file_rel, mtime_ms, size, content_hash, backup_file_path in entries:
                 if file_rel in metadata_files:
                     # Recorded by a writer (or another scan) since the walk: it has its version.
                     try:
@@ -448,7 +470,6 @@ class SyncServiceServicer:
                     user_name="System"
                 )
                 logger.info(f"First Scan: Backup version created for {file_rel} -> {backup_file_path}")
-        first_scan.clear()  # consumed: recorded, or its backup removed
 
     def _merge_and_save(self, owner_username: str, vault_id: str, metadata_files: dict, current_files: dict,
                         recorded: Optional[list]) -> dict:
@@ -1578,6 +1599,11 @@ class SyncServiceServicer:
                 # A collaborator syncs a shared vault; only its owner can wipe it.
                 return wire_types.PurgeResponse(ok=False, error="Only the vault's owner can purge it")
             vault_path = self._get_vault_path(owner_username, request.vault_id)
+            twin = await asyncio.to_thread(self._same_folder_vault, owner_username, request.vault_id)
+            if twin:
+                # A case-insensitive disk: both vaults' folders are one; wiping it would take the other's.
+                return wire_types.PurgeResponse(
+                    ok=False, error=f"Vault '{request.vault_id}' shares its folder with '{twin}' on this disk; not purged")
 
             def purge_locked():
                 # Under the vault lock, like the scan's save: no upload, delete or restore lands

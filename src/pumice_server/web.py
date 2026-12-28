@@ -2392,7 +2392,8 @@ def user_device_create_view(request):
     user_info = request.identity
     try:
         body = request.json_body
-        device_name = (body.get("device_name") or "").strip()
+        raw_name = body.get("device_name")
+        device_name = raw_name.strip() if isinstance(raw_name, str) else ""
         if not device_name:
             return Response(status=400, body=json.dumps({"error": "Missing device_name"}).encode("utf-8"), content_type="application/json")
 
