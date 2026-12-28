@@ -39,8 +39,18 @@ def _backup_file(src_path: str, dst_path: str) -> None:
     # way is removed: no row would ever point at it.
     try:
         os.link(src_path, dst_path)
+    except FileExistsError:
+        raise  # a name already taken: never copied over (it may be linked to another version)
     except OSError:
         _copy_whole(src_path, dst_path)
+
+
+def _remove_quietly(path) -> None:
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _copy_whole(src_path: str, dst_path: str) -> None:
@@ -60,8 +70,8 @@ DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes 
 from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, FALLBACK_TEMP_PREFIX, in_server_temp_dir, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
-TEMP_MAX_AGE_SECONDS = 3600
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # same as main.py's clean_temp_files
+TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def _to_vault_key(os_rel_path: str) -> str:
@@ -1121,16 +1131,20 @@ class SyncServiceServicer:
                     logger.error(f"Failed to create backup version for {rel_path}: {backup_err}")
                     backup_file_path = None
 
-            with self.repository.batch() as batch:
-                batch.save_one(owner_username, vault_id, rel_path, meta)
-                batch.record_change(owner_username, vault_id, rel_path, meta)
-                if backup_file_path:
-                    batch.add_history(
-                        owner_username=owner_username, vault_id=vault_id, path=rel_path,
-                        modified_at_ms=modified_at_ms, size_bytes=len(data),
-                        content_hash=calculated_hash, backup_file_path=backup_file_path,
-                        device_name=device_name, user_name=user_name,
-                    )
+            try:
+                with self.repository.batch() as batch:
+                    batch.save_one(owner_username, vault_id, rel_path, meta)
+                    batch.record_change(owner_username, vault_id, rel_path, meta)
+                    if backup_file_path:
+                        batch.add_history(
+                            owner_username=owner_username, vault_id=vault_id, path=rel_path,
+                            modified_at_ms=modified_at_ms, size_bytes=len(data),
+                            content_hash=calculated_hash, backup_file_path=backup_file_path,
+                            device_name=device_name, user_name=user_name,
+                        )
+            except Exception:
+                _remove_quietly(backup_file_path)  # no row points at it
+                raise
 
             if self.change_notifier is not None:
                 self.change_notifier.notify_change(owner_username, vault_id, meta)
@@ -1218,16 +1232,20 @@ class SyncServiceServicer:
                 logger.error(f"Failed to create backup version for deduped {rel_path}: {backup_err}")
                 backup_file_path = None
 
-        with self.repository.batch() as batch:
-            batch.save_one(owner_username, vault_id, rel_path, meta)
-            batch.record_change(owner_username, vault_id, rel_path, meta)
-            if backup_file_path:
-                batch.add_history(
-                    owner_username=owner_username, vault_id=vault_id, path=rel_path,
-                    modified_at_ms=modified_at_ms, size_bytes=meta["size_bytes"],
-                    content_hash=meta["content_hash"], backup_file_path=backup_file_path,
-                    device_name=device_name, user_name=user_name,
-                )
+        try:
+            with self.repository.batch() as batch:
+                batch.save_one(owner_username, vault_id, rel_path, meta)
+                batch.record_change(owner_username, vault_id, rel_path, meta)
+                if backup_file_path:
+                    batch.add_history(
+                        owner_username=owner_username, vault_id=vault_id, path=rel_path,
+                        modified_at_ms=modified_at_ms, size_bytes=meta["size_bytes"],
+                        content_hash=meta["content_hash"], backup_file_path=backup_file_path,
+                        device_name=device_name, user_name=user_name,
+                    )
+        except Exception:
+            _remove_quietly(backup_file_path)  # no row points at it
+            raise
 
         if self.change_notifier is not None:
             self.change_notifier.notify_change(owner_username, vault_id, meta)

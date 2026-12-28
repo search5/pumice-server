@@ -455,6 +455,15 @@ def _as_text(value):
     return value
 
 
+NAME_COLUMN_WIDTH = 100  # device_name / user_name columns
+
+
+def _fit_name(value):
+    # A client-chosen device or user name, cut to its column (a longer one would fail the insert --
+    # and with it a whole upload batch -- on every database that enforces VARCHAR widths).
+    return value[:NAME_COLUMN_WIDTH] if isinstance(value, str) else value
+
+
 # How long a SQLite writer waits for another one's transaction before giving up.
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 _WRITE_OPTION = "pumice_write"
@@ -656,8 +665,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             size_bytes=size_bytes,
             content_hash=self._enc(content_hash),
             backup_file_path=self._enc(backup_file_path),
-            device_name=self._enc(device_name),
-            user_name=self._enc(user_name),
+            device_name=self._enc(_fit_name(device_name)),
+            user_name=self._enc(_fit_name(user_name)),
             deleted=deleted,
             related_path=related_path,
         )
@@ -1615,7 +1624,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             conn.execute(insert(self._device_tokens).values(
                 token=token,
                 username=username,
-                device_name=device_name,
+                device_name=_fit_name(device_name),
                 created_at_ms=created_at_ms,
             ))
 
