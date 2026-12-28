@@ -1368,7 +1368,8 @@ def test_on_a_folding_collation_two_disk_spellings_of_one_key_keep_the_recorded_
     # MySQL/MariaDB's default collations hold "Note.md" and "note.md" (or "a.md " and "a.md") as
     # one key; a case-sensitive server disk can still have both.
     servicer, note, _ = setup_vault(tmp_path, repo)  # note.md recorded
-    repo._dialect_name = "mysql"
+    from pumice_server.repository import make_path_key
+    repo._path_key = make_path_key(True, False, True)  # as probed on a MySQL *_ci PAD SPACE collation
     (note.parent / "NOTE.md").write_text("another spelling")
     if not (note.parent / "note.md").exists() or (note.parent / "NOTE.md").samefile(note):
         pytest.skip("case-insensitive disk: both names are one file here")
@@ -1385,7 +1386,8 @@ def test_on_a_folding_collation_two_disk_spellings_of_one_key_keep_the_recorded_
 def test_the_folding_rule_also_ignores_trailing_spaces(tmp_path, repo):
     servicer, note, _ = setup_vault(tmp_path, repo)
     servicer._scan_and_merge  # (note.md recorded)
-    repo._dialect_name = "mysql"
+    from pumice_server.repository import make_path_key
+    repo._path_key = make_path_key(True, False, True)  # as probed on a MySQL *_ci PAD SPACE collation
     (note.parent / "note.md ").write_text("pad space spelling")
     merged = servicer._scan_and_merge(str(note.parent), "alice", "vault1")
     assert "note.md" in merged and "note.md " not in merged
