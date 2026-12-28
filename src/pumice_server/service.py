@@ -45,7 +45,7 @@ MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
 
 
-from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
+from .vault_paths import resolve_vault_dir, is_plain_vault_id, unstorable_reason, FALLBACK_TEMP_PREFIX, in_server_temp_dir, TEMP_DIR_MARKER, is_reserved_owner_name, is_server_temp_dir, replace_into, writable_target, safe_rel_path as _safe_rel_path  # noqa: E402
 from . import vault_slots  # noqa: E402
 
 TEMP_MAX_AGE_SECONDS = 3600  # same as main.py's clean_temp_files
@@ -117,7 +117,7 @@ def _still_a_file(full_path: str) -> bool:
     # Gone only when it really is: not there, or now something other than a file. Any other error
     # (permissions, a network-mount blip) keeps it -- never a tombstone for every device.
     try:
-        return not stat_module.S_ISDIR(os.lstat(full_path).st_mode)
+        return stat_module.S_ISREG(os.lstat(full_path).st_mode)  # a link, FIFO, folder: not a file
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError:
@@ -1218,8 +1218,9 @@ class SyncServiceServicer:
             logger.error(f"DownloadFiles ownership check failed for vault {vault_id}: {e}")
             return
 
-        if not writable_target(vault_path, rel_path):
-            return  # the server's temp files (and their marker) are no vault file
+        if (any(part.startswith(FALLBACK_TEMP_PREFIX) for part in rel_path.split("/")[:-1])
+                and in_server_temp_dir(vault_path, rel_path)):
+            return  # a file in a temp folder the server made (or its marker) is no vault file
         file_path = os.path.join(vault_path, rel_path)
         file_meta = self.repository.load_one(owner_username, vault_id, rel_path)
 
