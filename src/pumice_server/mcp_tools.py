@@ -163,7 +163,8 @@ def get_recent_notes(repository, owner_username: str, vault_id: str, limit: int 
 
 
 def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, relative_path: str,
-                            must_exist: bool = True, refuse_trailing_space: bool = False) -> str:
+                            must_exist: bool = True, refuse_trailing_space: bool = False,
+                            changing: bool = False) -> str:
     """Resolves a note's live on-disk path under data_dir/vaults/<owner>/<vault_id>/ (the tree
     service.py's _scan_and_merge treats as a vault's current content -- distinct from history's
     per-version backup files). Rejects any relative_path that would escape that directory, via a
@@ -176,9 +177,9 @@ def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, r
                                       refuse_trailing_space=refuse_trailing_space)
     except ValueError:
         raise ToolError(f"Invalid vault_id: '{vault_id}'")
-    if is_server_merged_path(relative_path):
-        # Settings the server merges (bookmarks, community plugins): written through sync only,
-        # which keeps their merge bases.
+    if changing and is_server_merged_path(relative_path):
+        # Settings the server merges (bookmarks, community plugins): read freely, but changed
+        # through sync only, which keeps their merge bases.
         raise ToolError(f"'{relative_path}' is a settings file, not a note")
     # Reading: one of the owner's own vaults (its folder under vaults/<owner>/). A write may be the
     # vault's first file (a new or just-purged vault) and creates the folder -- the plain-id and

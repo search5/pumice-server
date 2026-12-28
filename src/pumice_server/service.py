@@ -1459,17 +1459,21 @@ class SyncServiceServicer:
                 # Under the vault lock, like the scan's save: no upload, delete or restore lands
                 # half way through (a live row for a file the rmtree removes).
                 with path_locks.vault_lock(owner_username, request.vault_id):
-                    key = (owner_username, request.vault_id)
-                    self._purge_generation[key] = self._purge_generation.get(key, 0) + 1
-                    backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
-                    for backup_path in backup_paths:
-                        try:
-                            if os.path.exists(backup_path):
-                                os.remove(backup_path)
-                        except Exception as backup_err:
-                            logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
-                    if os.path.exists(vault_path):
-                        shutil.rmtree(vault_path)
+                    try:
+                        backup_paths = self.repository.purge_vault(owner_username, request.vault_id)
+                        for backup_path in backup_paths:
+                            try:
+                                if os.path.exists(backup_path):
+                                    os.remove(backup_path)
+                            except Exception as backup_err:
+                                logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
+                        if os.path.exists(vault_path):
+                            shutil.rmtree(vault_path)
+                    finally:
+                        # Once it's done (or failed half way): a walk that began meanwhile saw the
+                        # old count, so its save re-checks the files it found.
+                        key = (owner_username, request.vault_id)
+                        self._purge_generation[key] = self._purge_generation.get(key, 0) + 1
 
             await vault_slots.run_for_vault(owner_username, request.vault_id, purge_locked)
 
