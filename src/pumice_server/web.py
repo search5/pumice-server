@@ -574,7 +574,9 @@ def user_login_view(request):
         logger.info(f"Successful login for user '{username}'.")
 
         session_token = secrets.token_hex(32)
-        request.repository.create_device_token(session_token, username, device_name, int(time.time() * 1000))
+        # The account's own spelling (the users row), not what was typed: a users table that
+        # matches case-insensitively must not create a second owner ("Alice" vs "alice").
+        request.repository.create_device_token(session_token, user["username"], device_name, int(time.time() * 1000))
         set_session_cookie(request, session_token)
 
         return {

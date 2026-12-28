@@ -96,6 +96,8 @@ def test_the_type_stores_utf8_bytes_and_reads_back_str():
 def byte_repo(monkeypatch):
     monkeypatch.setattr(Utf8Bytes, "BINARY_DIALECTS", frozenset({"mysql", "mariadb", "sqlite"}))
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    if r.engine.dialect.name != "sqlite":
+        pytest.skip("simulates MySQL byte storage on SQLite (the real-database run redirects it)")
     r.init_db()
     return r
 
@@ -127,16 +129,18 @@ def test_queries_keep_working_and_return_str_on_byte_storage(byte_repo):
 
 
 def test_a_path_longer_than_the_mysql_column_is_refused_not_truncated(repo):
-    repo.max_path_bytes = PATH_BYTES
+    repo.max_path_bytes, repo.max_path_chars = PATH_BYTES, None  # VARBINARY: bytes, no character limit
     assert _storable_path(repo, "a" * PATH_BYTES) is True
     assert _storable_path(repo, "a" * (PATH_BYTES + 1)) is False
     korean = "가" * (PATH_BYTES // 3 + 1)  # 3 bytes each
     assert _storable_path(repo, korean) is False
 
 
-def test_sqlite_has_no_byte_limit(repo):
-    assert repo.max_path_bytes is None
-    assert _storable_path(repo, "a" * (PATH_BYTES + 1)) is True
+def test_other_databases_have_no_byte_limit_only_the_varchar_character_limit(repo):
+    # VARCHAR(500) holds 500 characters, whatever their UTF-8 width.
+    assert repo.max_path_bytes is None and repo.max_path_chars == 500
+    assert _storable_path(repo, "\uac00" * 500) is True   # 1500 bytes
+    assert _storable_path(repo, "a" * 501) is False
 
 
 def test_mysql_never_pads_and_probing_is_gone(repo):
@@ -163,14 +167,16 @@ class FakeMySQL:
         params = dict(params or {})
         self.statements.append((sql, params))
         rows = []
-        if "GET_LOCK" in sql:
-            rows = [(self.lock,)]
-        elif "RELEASE_LOCK" in sql or sql.startswith("SET SESSION"):
+        if "@@SESSION.lock_wait_timeout" in sql:
+            rows = [(31536000,)]
+        elif sql.startswith("SET SESSION"):
             rows = [(1,)]
         elif "information_schema.COLUMNS" in sql:
             info = self.columns.get((params["t"], params["c"]))
             if info:
-                rows = [(info[0], info[1], "YES" if info[2] else "NO")]
+                # DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH
+                width = info[4] if len(info) > 4 else (PATH_BYTES if info[0] == "varbinary" else 500)
+                rows = [(info[0], info[1], "YES" if info[2] else "NO", width)]
         elif "MAX(LENGTH(" in sql:
             m = re.search(r"MAX\(LENGTH\(`(\w+)`\)\), 0\) FROM `(\w+)`", sql)
             rows = [(self.columns[(m.group(2), m.group(1))][3],)]
@@ -262,22 +268,44 @@ def test_a_failed_alter_is_logged_and_the_rest_still_run(repo, caplog):
     assert any(r.levelno == logging.ERROR and "file_metadata" in r.getMessage() for r in caplog.records)
 
 
-def test_the_conversion_runs_under_get_lock_with_a_bounded_wait_and_releases_it(repo):
+def test_the_conversion_bounds_lock_waits_and_restores_the_session_setting(repo):
+    # One server process: no cross-instance lock. The bounded wait is a session setting -- put back
+    # before the connection goes back to the pool.
     conn = FakeMySQL(all_columns())
     repo._upgrade_path_collations(conn, "mysql", None)
     sqls = [s for s, _ in conn.statements]
-    lock_at = next(i for i, s in enumerate(sqls) if "GET_LOCK" in s)
+    assert not any("GET_LOCK" in s or "RELEASE_LOCK" in s for s in sqls)
+    set_at = next(i for i, s in enumerate(sqls) if s.startswith("SET SESSION lock_wait_timeout = 10"))
     first_read = next(i for i, s in enumerate(sqls) if "information_schema.COLUMNS" in s)
-    assert lock_at < first_read
-    assert any(s.startswith("SET SESSION lock_wait_timeout") for s in sqls)
-    assert "RELEASE_LOCK" in sqls[-1]
+    assert set_at < first_read
+    assert sqls[-1] == "SET SESSION lock_wait_timeout = 31536000"
 
 
-def test_another_instance_holding_the_lock_means_no_alter_and_degraded(repo):
-    conn = FakeMySQL(all_columns(), lock=0)
-    state = repo._upgrade_path_collations(conn, "mysql", None)
-    assert _alters(conn) == []
-    assert not any(exact for exact, _ in state.values())
+def test_the_session_setting_is_restored_even_when_a_read_fails(repo):
+    conn = FakeMySQL(all_columns())
+    real = conn.execute
+
+    def failing(stmt, params=None):
+        if "MAX(LENGTH(" in str(stmt):
+            raise RuntimeError("connection lost")
+        return real(stmt, params)
+
+    conn.execute = failing
+    with pytest.raises(RuntimeError):
+        repo._upgrade_path_collations(conn, "mysql", None)
+    assert conn.statements[-1][0] == "SET SESSION lock_wait_timeout = 31536000"
+
+
+def test_path_limits_come_from_the_actual_columns(repo):
+    # VARBINARY path columns: a byte limit. One left as VARCHAR(500) (not converted): a
+    # 500-character limit for every path, and no byte limit from that column.
+    cols = all_columns(data_type="varbinary", charset=None)
+    repo._dialect_name = "mysql"
+    repo._upgrade_path_collations(FakeMySQL(cols), "mysql", None)
+    assert repo._path_limits == (PATH_BYTES, None)
+    cols[("file_history", "path")] = ("varchar", "latin1", False, 10, 500)
+    repo._upgrade_path_collations(FakeMySQL(cols), "mysql", None)
+    assert repo._path_limits == (PATH_BYTES, 500)
 
 
 def test_the_extra_index_members_are_varbinary_on_mysql_only(repo):

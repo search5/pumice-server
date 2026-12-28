@@ -20,9 +20,9 @@ from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
 
 from .vault_paths import is_reserved_owner_name
 
-
-# pg_try_advisory_lock key for the startup index upgrade ("pumi").
-_PG_INDEX_UPGRADE_LOCK = 0x70756D69
+# The server runs as exactly one process per database (and data_dir): the startup schema upgrades
+# below need no cross-instance coordination, and nothing here guards against a second server
+# process writing the same tables.
 
 
 # Key columns compare exactly -- byte for byte, as on disk and in Python -- on every database:
@@ -50,9 +50,8 @@ _VAULT_KEY_TABLES = ("file_metadata", "file_history", "vault_change_log", "publi
 # (table, column, length): every key column that must compare exactly.
 KEY_COLUMNS = tuple((t, c, PATH_LENGTH) for t, c in PATH_COLUMNS) + tuple(
     (t, c, n) for t in _VAULT_KEY_TABLES for c, n in (("owner_username", OWNER_LENGTH), ("vault_id", VAULT_ID_LENGTH)))
-# Cross-instance locks for the startup conversion.
-_PG_COLLATION_UPGRADE_LOCK = 0x70756D63  # "pumc"
-_MYSQL_COLLATION_UPGRADE_LOCK = "pumice_collation_upgrade"
+# How long a startup ALTER may wait for a lock (another client holding the table) before it gives
+# up on that column; a session setting, put back afterwards.
 _LOCK_WAIT_SECONDS = 10
 _COLLATION_NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _CUBRID_EXACT_COLLATION = "utf8_bin"
@@ -245,6 +244,8 @@ class MetadataRepository(ABC):
     # The longest path (in UTF-8 bytes) the path columns hold, or None for no byte limit: a longer
     # one is refused by every writer, never truncated (see service._storable_path).
     max_path_bytes: Optional[int] = None
+    # The longest path in characters the path columns hold (VARCHAR(n)), or None for no such limit.
+    max_path_chars: Optional[int] = None
 
     @abstractmethod
     def record_journal_baseline(self, owner_username: str, vault_id: str) -> None:
@@ -465,7 +466,11 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # Until the columns themselves are checked (_run_path_collation_upgrade).
         self.pads_trailing_spaces = self._pads_for(self._dialect_name)
         self.exact_paths = True
-        self.max_path_bytes = PATH_BYTES if self._dialect_name in Utf8Bytes.BINARY_DIALECTS else None
+        binary = self._dialect_name in Utf8Bytes.BINARY_DIALECTS
+        self.max_path_bytes = PATH_BYTES if binary else None
+        self.max_path_chars = None if binary else PATH_LENGTH
+        # (bytes, chars) found by the startup upgrade from the actual path columns.
+        self._path_limits = (self.max_path_bytes, self.max_path_chars)
         self._meta = MetaData()
         self._define_tables()
         self.init_db()
@@ -486,8 +491,11 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 states = self._upgrade_path_collations(conn, self._dialect_name, target)
             self.exact_paths, pads = self._verdict(states)
             self.pads_trailing_spaces = pads
-        except Exception as e:  # unknown counts as not exact
+            self.max_path_bytes, self.max_path_chars = self._path_limits
+        except Exception as e:  # unknown counts as not exact -- and the strictest path limits
             self.exact_paths = False
+            if self._dialect_name in Utf8Bytes.BINARY_DIALECTS:
+                self.max_path_bytes, self.max_path_chars = PATH_BYTES, PATH_LENGTH
             logger.error(f"Could not check the key columns' collation ({e}); "
                          "conditional deletes no longer trust the cursor alone")
             return
@@ -516,8 +524,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         folding) collation no two rows can have keys that differ only in spelling -- the database
         treated them as one -- so moving to exact comparison can't make two rows collide on a key.
 
-        Runs under a cross-instance lock (PG advisory lock / MySQL GET_LOCK, skipped if another
-        instance holds it) with bounded lock waits; the columns are (re-)read under it."""
+        Also records the path columns' actual limits in self._path_limits: (max UTF-8 bytes, max
+        characters), each None when no column imposes one. Lock waits are bounded by a session
+        setting that is put back before the connection returns to the pool."""
         if dialect_name in ("mysql", "mariadb"):
             return self._upgrade_mysql(conn)
         if dialect_name == "postgresql":
@@ -537,32 +546,44 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     def _upgrade_mysql(self, conn) -> Dict[tuple, tuple]:
         states: Dict[tuple, tuple] = {}
-        locked = bool(conn.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": _MYSQL_COLLATION_UPGRADE_LOCK}).first()[0])
-        if locked:
-            conn.execute(text(f"SET SESSION lock_wait_timeout = {_LOCK_WAIT_SECONDS}"))
-        else:
-            logger.info("Another instance is converting the key columns; not converting here")
+        byte_limits, char_limits = [], []
+        saved = conn.execute(text("SELECT @@SESSION.lock_wait_timeout")).first()
+        conn.execute(text(f"SET SESSION lock_wait_timeout = {_LOCK_WAIT_SECONDS}"))
         columns = [(t, c, _MYSQL_BYTES_FOR_LENGTH[n], True) for t, c, n in KEY_COLUMNS]
         columns += [(t, c, nbytes, False) for t, c, _, nbytes in MYSQL_EXTRA_BINARY_COLUMNS]
+        path_cols = set(PATH_COLUMNS)
         try:
             for table, column, nbytes, is_key in columns:
                 row = conn.execute(text(
-                    "SELECT DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE FROM information_schema.COLUMNS "
+                    "SELECT DATA_TYPE, CHARACTER_SET_NAME, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH "
+                    "FROM information_schema.COLUMNS "
                     "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
                 ), {"t": table, "c": column}).first()
                 if row is None:
                     continue
                 data_type, charset, nullable = str(row[0]).lower(), row[1], row[2]
+                width = int(row[3]) if len(row) > 3 and row[3] is not None else None
                 exact = data_type == "varbinary"
-                if not exact and locked:
+                if not exact:
                     exact = self._convert_mysql_column(conn, table, column, nbytes, charset, nullable == "YES")
+                    if exact:
+                        width = nbytes
+                if (table, column) in path_cols:
+                    # VARBINARY holds bytes; a column left as VARCHAR holds characters.
+                    if exact:
+                        byte_limits.append(width or nbytes)
+                    else:
+                        char_limits.append(width or PATH_LENGTH)
                 if is_key:
                     # VARBINARY never pads; a column left as VARCHAR is judged unknown -- not exact,
                     # and padding assumed (paths ending in a space refused).
                     states[(table, column)] = (True, False) if exact else (False, True)
         finally:
-            if locked:
-                conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": _MYSQL_COLLATION_UPGRADE_LOCK})
+            # A session setting: the pooled connection would keep it for every later statement.
+            restore = int(saved[0]) if saved is not None and saved[0] is not None else None
+            conn.execute(text(f"SET SESSION lock_wait_timeout = {restore}" if restore is not None
+                              else "SET SESSION lock_wait_timeout = DEFAULT"))
+        self._path_limits = (min(byte_limits) if byte_limits else None, min(char_limits) if char_limits else None)
         return states
 
     def _convert_mysql_column(self, conn, table: str, column: str, nbytes: int, charset: Optional[str],
@@ -581,11 +602,15 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     def _upgrade_postgres(self, conn) -> Dict[tuple, tuple]:
         states: Dict[tuple, tuple] = {}
-        locked = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _PG_COLLATION_UPGRADE_LOCK}).first()[0])
-        if locked:
-            conn.execute(text(f"SET lock_timeout = '{_LOCK_WAIT_SECONDS}s'"))
-        else:
-            logger.info("Another instance is converting the key collations; not converting here")
+        self._path_limits = (None, PATH_LENGTH)  # VARCHAR(500): characters
+        # Nondeterministic collations (and pg_collation.collisdeterministic) came with PostgreSQL 12:
+        # before it every collation compares exactly.
+        version = conn.execute(text("SHOW server_version_num")).first()
+        if version is not None and int(version[0]) < 120000:
+            for table, column, _ in KEY_COLUMNS:
+                states[(table, column)] = (True, False)
+            return states
+        conn.execute(text(f"SET lock_timeout = '{_LOCK_WAIT_SECONDS}s'"))
         try:
             for table, column, length in KEY_COLUMNS:
                 # A deterministic collation (every built-in or libc one) already compares exactly:
@@ -599,25 +624,21 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 if row is None:
                     continue
                 exact = bool(row[0])
-                if not exact and locked:
+                if not exact:
                     exact = self._alter(conn, table, column,
                                         f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE VARCHAR({length}) COLLATE "C"')
                 states[(table, column)] = (exact, False)
         finally:
-            if locked:
-                conn.execute(text("RESET lock_timeout"))
-                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_COLLATION_UPGRADE_LOCK})
+            # A session setting: the pooled connection would keep it for every later statement.
+            conn.execute(text("RESET lock_timeout"))
         return states
 
     def _upgrade_cubrid(self, conn, target: Optional[str]) -> Dict[tuple, tuple]:
-        # CUBRID has no advisory lock: two instances starting together may both convert a column
-        # (the second ALTER is a no-op re-run); each column is re-read right before its ALTER.
-        # Waits are bounded where the server allows it (best effort).
-        try:
-            conn.execute(text(f"SET SYSTEM PARAMETERS 'lock_timeout={_LOCK_WAIT_SECONDS}'"))
-        except Exception:
-            pass
+        # No lock-wait bound here: CUBRID sets lock_timeout with SET SYSTEM PARAMETERS, which can't
+        # be read back to restore it (its scope and unit differ between versions) -- startup changes
+        # no server parameter. One server process: nothing of ours holds these tables meanwhile.
         states: Dict[tuple, tuple] = {}
+        self._path_limits = (None, PATH_LENGTH)  # VARCHAR(500): characters
 
         def read(table):
             rows = conn.execute(text(f'SHOW FULL COLUMNS FROM "{table}"')).fetchall()
@@ -629,13 +650,10 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 continue
             current = self._cubrid_behavior(conn, info[0])
             if not current[0] and target:
-                info = read(table).get(column)  # re-check right before converting
-                current = self._cubrid_behavior(conn, info[0]) if info else current
-                if info and not current[0]:
-                    null = "" if info[1] == "YES" else " NOT NULL"
-                    if self._alter(conn, table, column,
-                                   f'ALTER TABLE "{table}" MODIFY "{column}" VARCHAR({length}) COLLATE {target}{null}'):
-                        current = self._cubrid_behavior(conn, target)
+                null = "" if info[1] == "YES" else " NOT NULL"
+                if self._alter(conn, table, column,
+                               f'ALTER TABLE "{table}" MODIFY "{column}" VARCHAR({length}) COLLATE {target}{null}'):
+                    current = self._cubrid_behavior(conn, target)
             states[(table, column)] = current
         return states
 
@@ -1033,15 +1051,27 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         globally unique so far, which is exactly the bug being fixed)."""
         inspector = inspect(self.engine)
 
-        def vault_owner_map(conn) -> Dict[str, str]:
+        # Read once, up front, on its own connection: a failing read (a malformed legacy table)
+        # inside a migration's transaction would abort that transaction on PostgreSQL ("current
+        # transaction is aborted"), failing every step after it.
+        legacy_owners: Optional[Dict[str, str]] = None
+
+        def vault_owner_map(conn=None) -> Dict[str, str]:
+            nonlocal legacy_owners
+            if legacy_owners is not None:
+                return legacy_owners
+            legacy_owners = {}
             if not inspector.has_table("vault_owner"):
-                return {}
+                return legacy_owners
             try:
-                rows = conn.exec_driver_sql("SELECT vault_id, owner_username FROM vault_owner").fetchall()
-                return {r[0]: r[1] for r in rows}
+                with self.engine.connect() as own:
+                    rows = own.exec_driver_sql("SELECT vault_id, owner_username FROM vault_owner").fetchall()
+                legacy_owners = {r[0]: r[1] for r in rows}
             except Exception as e:
                 logger.error(f"Could not read legacy vault_owner table during migration: {e}")
-                return {}
+            return legacy_owners
+
+        vault_owner_map()
 
         # file_history: owner_username was added as a plain nullable column above (its primary
         # key -- history_id -- never changed), so this only needs a backfill UPDATE, not a
@@ -1337,35 +1367,26 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     @staticmethod
     def _upgrade_change_log_path_index_pg(conn) -> None:
         # A CONCURRENTLY build that failed part way leaves an INVALID index under the name, which
-        # IF NOT EXISTS would then skip for good: dropped and rebuilt.
+        # IF NOT EXISTS would then skip for good: dropped and rebuilt. (One server process: an
+        # INVALID index is always a failed build, never one in progress elsewhere.)
         # to_regclass resolves the name through search_path: this schema's index, not another's.
-        # One instance at a time (a rolling deploy starts several): an index another instance is
-        # building is INVALID until it finishes, and must not be dropped under it. Not acquired:
-        # that instance does the upgrade.
-        got = conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _PG_INDEX_UPGRADE_LOCK}).first()
-        if not got or not got[0]:
-            logger.info("Another instance is upgrading idx_change_log_owner_vault_path; skipped here")
-            return
+        row = conn.execute(text(
+            "SELECT i.indisvalid FROM pg_index i "
+            "WHERE i.indexrelid = to_regclass('idx_change_log_owner_vault_path')"
+        )).first()
+        # CONCURRENTLY waits for every transaction that can see the table: a long one (another
+        # client's) mustn't hang the startup.
+        conn.execute(text("SET lock_timeout = '10s'"))
         try:
-            row = conn.execute(text(
-                "SELECT i.indisvalid FROM pg_index i "
-                "WHERE i.indexrelid = to_regclass('idx_change_log_owner_vault_path')"
-            )).first()
-            # CONCURRENTLY waits for every transaction that can see the table: a long one (an idle
-            # connection of an old instance mid rolling deploy) mustn't hang the startup.
-            conn.execute(text("SET lock_timeout = '10s'"))
-            try:
-                if row is not None and not row[0]:
-                    conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS idx_change_log_owner_vault_path"))
-                conn.execute(text(
-                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_change_log_owner_vault_path "
-                    "ON vault_change_log (owner_username, vault_id, path, change_id)"
-                ))
-            finally:
-                # A session setting: the pooled connection would keep it for every later statement.
-                conn.execute(text("RESET lock_timeout"))
+            if row is not None and not row[0]:
+                conn.execute(text("DROP INDEX CONCURRENTLY IF EXISTS idx_change_log_owner_vault_path"))
+            conn.execute(text(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_change_log_owner_vault_path "
+                "ON vault_change_log (owner_username, vault_id, path, change_id)"
+            ))
         finally:
-            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_INDEX_UPGRADE_LOCK})
+            # A session setting: the pooled connection would keep it for every later statement.
+            conn.execute(text("RESET lock_timeout"))
 
     def migrate_history_on_rename(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> None:
         with self.engine.begin() as conn:
