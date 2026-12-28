@@ -720,10 +720,9 @@ class SyncServiceServicer:
                     conditional = bool(base_hash) or bool(local_hash) or synced_change_id is not None
                     if conditional:
                         allowed = s_hash in {h for h in (base_hash, local_hash) if h}
-                        # By cursor only where the key columns compare exactly: otherwise a path's
-                        # change rows can be filed under another spelling, and "unchanged since the
-                        # cursor" can't be trusted (degraded mode -- only a matching hash deletes).
-                        if not allowed and synced_change_id and getattr(self.repository, "exact_paths", True):
+                        # (The key columns compare exactly -- the startup schema check guarantees
+                        # it -- so a path's change rows are never filed under another spelling.)
+                        if not allowed and synced_change_id:
                             # A device that never fully synced (0) has seen nothing -- including a
                             # path with no recorded change at all (e.g. one predating the journal).
                             allowed = path_change_ids.get(path, 0) <= synced_change_id

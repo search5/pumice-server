@@ -3,8 +3,8 @@
 VARBINARY compares bytes exactly -- no collation, no PAD SPACE, no charset aliases -- so equality is
 the same in the database, on disk and in Python. Byte lengths keep every primary key and index
 within InnoDB's 3072-byte limit (utf8mb4 VARCHAR keys didn't: file_metadata's PK was 3420 bytes).
-A path longer than its column's byte width is refused, never truncated. Existing columns are
-converted at startup only when their stored bytes are already UTF-8 and fit.
+A path longer than its column's byte width is refused, never truncated. utf8mb4 servers and fresh
+installs only: nothing is converted at startup (see test_schema_check.py).
 """
 
 import logging
@@ -160,25 +160,6 @@ def test_mysql_never_pads_and_probing_is_gone(repo):
 
 
 # ─── no conversion of an existing MySQL/MariaDB database ─────────────────────────────────────
-
-
-def test_mysql_startup_converts_nothing_it_is_fresh_install_only(repo):
-    # utf8mb4 only, and fresh installs only: before this schema the server couldn't even create
-    # its tables on a utf8mb4 MySQL/MariaDB (file_metadata's PK was 3420 bytes > 3072), so there's
-    # no existing database to convert -- the VARBINARY key columns come from the schema itself.
-    for name in ("_upgrade_mysql", "_convert_mysql_column", "_rebuild_non_utf8_mysql_tables",
-                 "_restore_mysql_permalink", "_merge_owner_spellings_mysql"):
-        assert not hasattr(repo, name), name
-
-    class NoEngine:
-        def connect(self):
-            raise AssertionError("MySQL startup must not inspect or ALTER the key columns")
-
-    repo._dialect_name = "mysql"
-    repo.engine = NoEngine()
-    repo.exact_paths = True
-    repo._run_path_collation_upgrade()
-    assert repo.exact_paths is True
 
 
 def test_the_extra_index_members_are_varbinary_on_mysql_only(repo):

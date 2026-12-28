@@ -29,18 +29,6 @@ def _sqlite_only(r):
 
 # ─── 1. migration order + bytes ──────────────────────────────────────────────────────────────
 
-def test_init_db_migrates_owners_before_converting_key_columns(monkeypatch):
-    order = []
-    real_migrate = SqlAlchemyMetadataRepository._migrate_to_owner_scoped_schema
-    real_upgrade = SqlAlchemyMetadataRepository._run_path_collation_upgrade
-    monkeypatch.setattr(SqlAlchemyMetadataRepository, "_migrate_to_owner_scoped_schema",
-                        lambda self: (order.append("migrate"), real_migrate(self))[1])
-    monkeypatch.setattr(SqlAlchemyMetadataRepository, "_run_path_collation_upgrade",
-                        lambda self: (order.append("convert"), real_upgrade(self))[1])
-    SqlAlchemyMetadataRepository("sqlite:///:memory:")
-    assert order.index("migrate") < order.index("convert")
-
-
 def test_the_owner_migration_decodes_bytes_read_back_raw(monkeypatch):
     # A VARBINARY column read with exec_driver_sql gives bytes: the owner map must still match.
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
@@ -58,12 +46,6 @@ def test_the_owner_migration_decodes_bytes_read_back_raw(monkeypatch):
 
 
 # ─── 2. space-padded key columns ─────────────────────────────────────────────────────────────
-
-def test_the_pads_verdict_covers_owner_and_vault_key_columns():
-    states = {("file_metadata", "path"): (True, False), ("file_metadata", "vault_id"): (True, True)}
-    exact, pads_paths, pads_keys = SqlAlchemyMetadataRepository._verdict(states)
-    assert (exact, pads_paths, pads_keys) == (True, False, True)
-
 
 def test_a_vault_id_or_owner_ending_in_a_space_is_refused_when_keys_pad(tmp_path):
     root = str(tmp_path)
