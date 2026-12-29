@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 def _temp_dirs(data_dir: str):
-    yield os.path.join(data_dir, "tmp")
+    yield os.path.join(data_dir, "tmp")  # nothing writes here now: leftovers of older versions only
     yield os.path.join(data_dir, "vaults", SHARED_TEMP_DIR)
 
 

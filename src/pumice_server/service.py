@@ -621,9 +621,14 @@ class SyncServiceServicer:
             backup_file_path = None
             try:
                 stat = os.stat(file_path)
-                old_mtime = old_meta.get("modified_at_ms") if old_meta else int(stat.st_mtime * 1000)
-                old_size = old_meta.get("size_bytes") if old_meta else stat.st_size
-                old_hash = old_meta.get("content_hash") if old_meta else calculate_sha256(file_path)
+                # The history row describes the file that is copied: the scan's record only when the
+                # file still is that version (an unconditional delete from an older client doesn't
+                # re-check it, so an upload since the scan could have replaced it).
+                same_version = bool(old_meta) and old_meta.get("size_bytes") == stat.st_size and \
+                    abs((old_meta.get("modified_at_ms") or 0) - int(stat.st_mtime * 1000)) <= 1
+                old_mtime = old_meta.get("modified_at_ms") if same_version else int(stat.st_mtime * 1000)
+                old_size = stat.st_size
+                old_hash = old_meta.get("content_hash") if same_version and old_meta.get("content_hash") else calculate_sha256(file_path)
                 timestamp = int(time.time() * 1000)
                 backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
                 os.makedirs(backup_dir, exist_ok=True)

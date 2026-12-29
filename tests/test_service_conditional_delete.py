@@ -1415,3 +1415,17 @@ def test_a_refused_delta_delete_pushes_nothing(tmp_path, repo):
     servicer.change_notifier.subscribe("alice", "vault1", seen.append)
     delta(servicer, [tombstone(base_hash="0" * 64)])  # not the version on the server
     assert note.exists() and seen == []
+
+
+def test_an_unconditional_delete_records_the_version_it_actually_backs_up(tmp_path, repo):
+    servicer, note, server_hash = setup_vault(tmp_path, repo)
+    scanned = repo.load_one("alice", "vault1", "note.md")
+    newer = note.parent / "incoming.tmp"
+    newer.write_text("a newer version written since the scan")
+    os.replace(newer, note)  # another device's upload (a new file, as an upload does: the first-scan backup keeps the old bytes)
+    note_bytes = note.read_bytes()
+    new_hash = hashlib.sha256(note_bytes).hexdigest()
+    servicer._delete_on_server(str(note.parent), "alice", "vault1", "note.md", scanned, 1, 1, "dev", "user", None)
+    backed_up = [h for h in repo.get_history("alice", "vault1", "note.md")
+                 if h.get("backup_file_path") and open(h["backup_file_path"], "rb").read() == note_bytes]
+    assert backed_up and all(h["content_hash"] == new_hash for h in backed_up) and new_hash != server_hash
