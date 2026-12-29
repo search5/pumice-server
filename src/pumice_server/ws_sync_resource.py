@@ -104,11 +104,17 @@ def _str_or_empty(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _int_or_zero(value) -> int:
+    # A time or a size is a number; null or text from a buggy client is 0 rather than an error
+    # that would fail every later cycle of that device.
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _file_meta_from_dict(d: dict) -> "wire_types.FileMeta":
     return wire_types.FileMeta(
         path=_str_or_empty(d.get("path")),
-        modified_at_ms=d.get("modifiedAtMs", 0),
-        size_bytes=d.get("sizeBytes", 0),
+        modified_at_ms=_int_or_zero(d.get("modifiedAtMs")),
+        size_bytes=_int_or_zero(d.get("sizeBytes")),
         content_hash=_str_or_empty(d.get("contentHash")),
         is_deleted=d.get("isDeleted") is True,  # only a real true deletes (not "false")
         base_hash=_str_or_empty(d.get("baseHash")),
@@ -454,8 +460,8 @@ class SyncWsSession:
         vault_id = payload.get("vaultId") or self.vault_id or ""
         rel_path = _str_or_empty(payload.get("path"))
         content_hash = _str_or_empty(payload.get("contentHash"))
-        size_bytes = payload.get("sizeBytes", 0)
-        modified_at_ms = payload.get("modifiedAtMs", 0)
+        size_bytes = _int_or_zero(payload.get("sizeBytes"))
+        modified_at_ms = _int_or_zero(payload.get("modifiedAtMs"))
         # Only bookmarks.json / community-plugins.json pushes carry this (see config_merge.py).
         base_hash = _str_or_empty(payload.get("baseHash"))
         try:
@@ -559,8 +565,8 @@ class SyncWsSession:
         self.authenticated = True
         self.caller_username = device["username"]
         self.vault_id = vault_id
-        self.device_name = payload.get("deviceName", "")
-        self.user_name = payload.get("userName", "")
+        self.device_name = _str_or_empty(payload.get("deviceName"))
+        self.user_name = _str_or_empty(payload.get("userName"))
         self.token = token
 
         self._send({

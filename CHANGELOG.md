@@ -35,7 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   check answers an `INTERNAL` frame without dropping the connection. A `push_req` with
   `vaultId: null` means the session's vault like every other operation, and a
   connection closing for lost access takes no further `init`. A file the database
-  can't store is logged once per path and vault instead of on every sync cycle. Unexpected errors on the WebSocket and
+  can't store is logged once per path and vault instead of on every sync cycle. A WebSocket client that
+  sends `null` or text for `deviceName`, `userName`, `modifiedAtMs` or `sizeBytes` is
+  read with an empty name or 0 instead of failing every later operation. Unexpected errors on the WebSocket and
   a failed push's file move answer with a fixed message (the cause is in the server
   log) instead of the exception text, which can hold server paths or database details.
 

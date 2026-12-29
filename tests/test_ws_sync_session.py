@@ -330,3 +330,15 @@ def test_a_null_vault_id_on_push_req_means_this_sessions_vault():
     except Exception:
         pass  # the fake servicer can't finish a push; only the vault check matters here
     assert "another vault" not in json.dumps(sender.sent)
+
+
+def test_init_with_null_device_and_user_names_keeps_the_session_usable():
+    session, sender = make_session()
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1", "deviceName": None, "userName": 5})
+    assert session.authenticated is True and session.device_name == "" and session.user_name == ""
+
+
+def test_a_file_entry_with_null_time_or_size_is_read_as_zero():
+    from pumice_server.ws_sync_resource import _file_meta_from_dict
+    m = _file_meta_from_dict({"path": "a.md", "modifiedAtMs": None, "sizeBytes": "7"})
+    assert (m.modified_at_ms, m.size_bytes) == (0, 0)
