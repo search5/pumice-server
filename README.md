@@ -122,6 +122,11 @@ Future schema changes are planned as versioned Alembic migrations.
 There's no self-service sign-up. New accounts are created by an admin, either via the admin
 dashboard or `POST /api/admin/users/create`. Once an account exists:
 
+- Its **email is fixed at creation**: a user can change the name and the password in the
+  dashboard's profile page, but not the email, and there is no admin screen that changes it
+  either (for now). Vault sharing and site collaboration match invitations by this email, so it
+  has to be an address an admin chose, not one a user typed in later.
+
 - There is exactly **one** kind of credential: a `device_tokens` row (token, username,
   device_name, created_at_ms). Every login — browser dashboard or Obsidian plugin — mints one.
   Logging in again from another device/browser doesn't invalidate earlier sessions; each is its

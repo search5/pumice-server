@@ -202,6 +202,9 @@ msgstr "프로필 정보 로드 중 오류가 발생했습니다: "
 msgid "mypage.msg_load_failed"
 msgstr "프로필을 불러오지 못했습니다."
 
+msgid "mypage.msg_name_required"
+msgstr "이름은 필수 입력 사항입니다."
+
 msgid "mypage.msg_name_email_required"
 msgstr "이름과 이메일은 필수 입력 사항입니다."
 

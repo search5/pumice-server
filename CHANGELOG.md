@@ -178,6 +178,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **The profile email can't be changed.** `POST /api/user/profile/update` now keeps the
+  email set when the account was created (a request that repeats it or leaves it out still
+  updates the name and the password; a different one is a 400 that changes nothing). Vault
+  shares and site invitations match the caller's email, which a user could change to someone
+  else's invited address without proof. There is no admin screen that changes it either, for
+  now; the dashboard's email field is read-only, and an account without an email can again
+  save its name. Spec: `docs/specs/profile-email-locked.md`.
 - **A note changed by an MCP tool is pushed live.** `write_note`, `delete_note` and
   `rename_note` now call the same `ChangeNotifier` the sync service uses once the change is
   saved (a rename sends the old path's deletion, then the new path), so devices connected to

@@ -189,9 +189,9 @@
             const email = document.getElementById("mypageEmail").value.trim();
             const password = document.getElementById("mypagePassword").value;
 
-            if (!name || !email) {
+            if (!name) {
                 alertEl.className = "alert alert-error";
-                alertEl.innerText = t("mypage.msg_name_email_required");
+                alertEl.innerText = t("mypage.msg_name_required");
                 alertEl.style.display = "block";
                 return;
             }

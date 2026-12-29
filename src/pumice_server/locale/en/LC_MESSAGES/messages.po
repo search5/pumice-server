@@ -206,6 +206,9 @@ msgstr "An error occurred while loading your profile: "
 msgid "mypage.msg_load_failed"
 msgstr "Failed to load your profile."
 
+msgid "mypage.msg_name_required"
+msgstr "Name is required."
+
 msgid "mypage.msg_name_email_required"
 msgstr "Name and email are required."
 

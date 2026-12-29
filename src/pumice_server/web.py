@@ -3078,13 +3078,25 @@ def user_profile_update_view(request):
     try:
         body = request.json_body
         name = body.get("name")
-        email = body.get("email")
+        requested_email = body.get("email")
         new_password = body.get("password")
-        
-        if not name or not email:
-            return Response(status=400, body=json.dumps({"error": "Name and email are required"}).encode("utf-8"), content_type="application/json")
-            
-        # Update the profile (name, email)
+
+        if not name:
+            return Response(status=400, body=json.dumps({"error": "Name is required"}).encode("utf-8"), content_type="application/json")
+
+        # The email is set when an admin creates the account and can't be changed here (docs/specs/
+        # profile-email-locked.md): vault shares and site invitations are matched by it, so a
+        # self-service change would let anyone take over an invitation addressed to someone else.
+        # The request may repeat the current value (the dashboard form does) or leave it out; a
+        # different value changes nothing at all, not even the name or the password.
+        user = request.repository.get_user_by_username(username)
+        if not user:
+            return Response(status=404, body=json.dumps({"error": "User not found"}).encode("utf-8"), content_type="application/json")
+        email = user.get("email") or ""
+        if requested_email is not None and str(requested_email).strip().lower() != email.strip().lower():
+            return Response(status=400, body=json.dumps({"error": "The email address can't be changed"}).encode("utf-8"), content_type="application/json")
+
+        # Update the profile (the name; the email is passed through as it is)
         request.repository.update_user_profile(username, name, email)
 
         # If a password change was requested
