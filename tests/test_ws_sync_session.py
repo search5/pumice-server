@@ -277,3 +277,14 @@ def test_a_revoked_token_or_removed_share_stops_an_open_session_at_its_next_op()
     repo.devices.clear()  # the admin deletes the account (its tokens go)
     send_envelope(session, "delta_req", {"vaultId": "vault1"})
     assert sender.last["payload"]["code"] == "UNAUTHENTICATED" and session.authenticated is False
+
+
+def test_losing_access_ends_the_connection():
+    repo = FakeRepository()
+    closed = []
+    sender = RecordingSender()
+    session = SyncWsSession(repo, FakeServicer(), sender, on_access_lost=lambda: closed.append(True))
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1"})
+    repo.devices.clear()
+    send_envelope(session, "delta_req", {"vaultId": "vault1"})
+    assert closed == [True]

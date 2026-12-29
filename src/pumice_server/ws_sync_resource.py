@@ -283,12 +283,14 @@ _STREAM_HANDLERS: Dict[str, Callable] = {
 
 class SyncWsSession:
     def __init__(self, repository, servicer, send: SendFn, send_binary: Optional[Callable[[bytes], None]] = None,
-                 on_authenticated: Optional[Callable[[str, str], None]] = None):
+                 on_authenticated: Optional[Callable[[str, str], None]] = None,
+                 on_access_lost: Optional[Callable[[], None]] = None):
         self.repository = repository
         self.servicer = servicer
         self._send = send
         self._send_binary = send_binary
         self._on_authenticated = on_authenticated
+        self._on_access_lost = on_access_lost
         self.authenticated = False
         self.owner_username: Optional[str] = None
         self.vault_id: Optional[str] = None
@@ -493,7 +495,7 @@ class SyncWsSession:
     def _still_authorized(self) -> bool:
         """A session is authorized at init, but a connection can stay open for days: a token that was
         revoked, a deleted account or a removed share must stop working for the next operation, not
-        only for the next connection. Answers an error and ends the session when access is gone."""
+        only for the next connection. Answers an error and has the connection closed when access is gone."""
         try:
             if not self.repository.get_device_token(self.token):
                 code, why = "UNAUTHENTICATED", "This device's token is no longer valid"
@@ -502,8 +504,10 @@ class SyncWsSession:
                 return True
         except VaultAccessDenied:
             code, why = StatusCode.PERMISSION_DENIED.name, "No access to this vault any more"
-        self.authenticated = False  # a later op needs a new init, which checks again
+        self.authenticated = False
         self._send_error(code, why)
+        if self._on_access_lost is not None:
+            self._on_access_lost()  # the connection ends: its live subscription and any stream go with it
         return False
 
     def _handle_init(self, payload: dict) -> None:
@@ -609,7 +613,8 @@ class SyncWebSocketProtocol(WebSocketServerProtocol):
 
     def onOpen(self):
         self._session = SyncWsSession(self._repository, self._servicer, send=self._send_json,
-                                       send_binary=self._send_binary, on_authenticated=self._on_authenticated)
+                                       send_binary=self._send_binary, on_authenticated=self._on_authenticated,
+                                       on_access_lost=self._on_access_lost)
         self._init_timeout_call = self._reactor.callLater(INIT_TIMEOUT_SECONDS, self._on_init_timeout)
 
     def onMessage(self, payload, isBinary):
@@ -630,6 +635,9 @@ class SyncWebSocketProtocol(WebSocketServerProtocol):
             self._init_timeout_call.cancel()
         if self._unsubscribe is not None:
             self._unsubscribe()
+
+    def _on_access_lost(self) -> None:
+        self.sendClose(code=4003, reason="access revoked")
 
     def _on_authenticated(self, owner_username: str, vault_id: str) -> None:
         if self._change_notifier is not None:
