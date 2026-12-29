@@ -191,3 +191,17 @@ def test_mcp_rename_with_the_source_missing_on_disk_is_a_tool_error(tmp_path):
     with pytest.raises(ToolError, match="not found on disk"):
         resource._move_vault_file("alice", "vault1", "old.md", "new.md")
     assert (vault / "new.md").read_bytes() == b"there"
+
+
+def test_admin_user_create_view_names_the_trailing_space_where_the_database_pads_keys():
+    import json
+    from types import SimpleNamespace
+    from pumice_server import web
+    r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    r.pads_key_spaces = True  # as on CUBRID
+    request = SimpleNamespace(identity={"username": "admin"}, repository=r,
+                              json_body={"username": "bob ", "password": "pw"})
+    response = web.admin_user_create_view(request)
+    assert response.status_code == 400
+    assert "space" in json.loads(response.body)["error"] and "already exists" not in response.text
+    assert r.get_user_by_username("bob ") is None

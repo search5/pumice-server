@@ -699,7 +699,7 @@ def load_publish_meta(data_dir: str, owner_username: str, vault_id: str, filenam
         except Exception as e:
             error = e
         if filename in _ACCESS_CONTROL_FILES:
-            # Reading it as "no passwords" would serve a protected site to everyone.
+            # Not read as an empty list: the password list answers 500 until the owner sets a password again.
             raise ValueError(f"publish metadata {filename!r} of vault {vault_id!r} is unreadable: {error}")
     return default if default is not None else {}
 
@@ -709,7 +709,7 @@ _SET_ASIDE_LOCK = threading.Lock()
 def _keep_a_copy(path: str) -> str:
     """A copy of a damaged file as `<name>.corrupt-<ms>` (raises OSError if it can't be made). The
     file itself stays where it is until the save that replaces it: a file that went missing in
-    between would read as "no passwords" and open a protected site."""
+    between would read as an empty list, and a reader would see the passwords as gone."""
     aside = f"{path}.corrupt-{int(time.time() * 1000)}"
     try:
         os.link(path, aside)  # the damaged file is replaced, never edited in place: the link keeps its content
@@ -2346,7 +2346,6 @@ def publish_options_view(request):
         data_dir = request.registry.settings.get("data_dir")
         incoming = request.json_body.get("options")
         if isinstance(incoming, dict):
-            before = _load_site_options(data_dir, owner, vault_id)
             current = load_publish_meta_for_update(data_dir, owner, vault_id, "options.json", {})
             current.update({k: v for k, v in incoming.items() if k in _SITE_OPTIONS_DEFAULTS})
             save_publish_meta(data_dir, owner, vault_id, "options.json", current)
@@ -2731,6 +2730,9 @@ def admin_user_create_view(request):
         # The username is a folder directly under vaults/: one plain name (see vault_paths).
         if not is_plain_owner_name(username):
             return Response(status=400, body=json.dumps({"error": "Invalid username: it must be one plain folder name"}).encode("utf-8"), content_type="application/json")
+
+        if getattr(request.repository, "pads_key_spaces", False) is True and username.endswith(" "):
+            return Response(status=400, body=json.dumps({"error": "Invalid username: it must not end in a space on this database"}).encode("utf-8"), content_type="application/json")
 
         pw_hash = hash_password(password)
         success = request.repository.create_user(

@@ -35,8 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   reading every row of the vault (a vault found to have none is remembered
   for a minute, and asked again only after that or while such rows are left; an
   upload removes them only once its own row is stored).
-  A removal whose path can't name a file no longer triggers a site rebuild or a
-  "removed" log line. Requested paths are logged quoted everywhere in the
+  A removal whose path can't name a file no longer logs a "removed" line. Requested paths are logged quoted everywhere in the
   publish endpoints, so a path with a line break can't forge log lines.
 - A stale row naming a path outside the vault no longer makes the file list
   report the size and times of a file in another vault (it reports none). The
@@ -96,8 +95,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `obs-id` header, a parameter or the body (an id like `../bob/v` listed,
   uploaded to, removed from or downloaded from another owner's vault); on the
   public page route the owner and vault came from the URL (`..` as either let
-  anyone read any file under the data directory, and skipped the site
-  password). Such ids (and, on CUBRID, ones ending in a space) are now refused
+  anyone read any file under the data directory). Such ids (and, on CUBRID, ones ending in a space) are now refused
   before any lookup: 403 on the authenticated endpoints, 404 on the public page.
 - The slug lookup (`publish_slugs`) took each vault id from the request body
   as a path: an id like `../bob/v` read another owner's `site.json`, and every
@@ -106,13 +104,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   that isn't a plain folder name is answered as itself without a lookup, and the
   other ids are still served. A publish metadata file holding the wrong JSON type
   (`[]` for `site.json`) reads as empty instead of crashing its readers, except
-  `passwords.json`: an unreadable or wrong-typed one makes the sites it protects
-  (and the password list) answer 500 instead of serving them unprotected. The
+  `passwords.json`: an unreadable or wrong-typed one makes the password list
+  answer 500 instead of reading as empty. The
   views that change `passwords.json`, `shares.json`, `site.json` or
   `options.json` keep a damaged file aside as `<name>.corrupt-<ms>` and start
-  from an empty one, so the owner can set the passwords again through the API (a password
-  deletion on a damaged file answers 500, as the list does, so it can't leave a
-  protected site with no password).
+  from an empty one, so the owner can set the passwords again through the API (a
+  password deletion on a damaged file answers 500, as the list does, so it can't
+  silently empty the list). Note that the default renderer does not check site
+  passwords when it serves a page: `passwords.json` is only stored and listed
+  (the same as before this release).
 - A path that isn't text, contains a NUL or a lone surrogate or a name too long
   for the disk, or a body that isn't a JSON object, answers 400 on upload,
   remove and download instead of a 500 (the public site lookup reads such a
@@ -128,6 +128,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Upgrade note: the server never converts an existing database in place.** At
+  startup it only checks that the key and path columns compare exactly
+  (PostgreSQL `COLLATE "C"`, CUBRID `utf8_bin`, MySQL/MariaDB `VARBINARY`) and,
+  if one doesn't, refuses to start (`SchemaUpgradeRequired`) and names the
+  columns. Upgrade by a one-time backup and reload: create the new schema in an
+  empty database with `server --init-schema-only` (it seeds nothing), load the
+  data, then start as usual (see the README). The automatic upgrade of an
+  existing MySQL/MariaDB database and the degraded start mode were removed.
+- Paths compare exactly on every database, and MySQL/MariaDB store key and path
+  columns as `VARBINARY`. A conditional delete in the sync service (a delete
+  applies only to the version the client saw) and a backup before every delete
+  (a delete without a backup is refused) protect against lost files; emptying a
+  vault is for its owner only. SQLite uses one connection per thread with WAL
+  and serialized writes; it is meant for personal and test use, and a
+  multi-user server should use PostgreSQL or MariaDB.
 - What is published is what has a row. The public page (note, permalink, alias,
   `_raw/`, `_cache.json`, `_search`), the file listing and the download serve a
   file only when the vault has a row for it; a file on the disk without one
@@ -142,10 +157,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (also after resolving symbolic links). A test reads `web.py` and fails when a
   publish view joins a path under the published folder on its own again. A
   removal and an upload of one path take the same lock.
-
-- Purging a vault no longer looks for another vault sharing its folder. The
-  server is meant for Linux disks, which keep names that differ in case or
-  Unicode normalization apart, so no two vaults share a folder.
 
 ## [0.2.11] - 2026-11-06
 
