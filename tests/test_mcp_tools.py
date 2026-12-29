@@ -9,6 +9,7 @@ service.py).
 from contextlib import contextmanager
 
 import base64
+import hashlib
 
 import pytest
 
@@ -81,6 +82,7 @@ class FakeRepository:
             "size_bytes": kwargs["size_bytes"],
             "content_hash": kwargs["content_hash"],
             "backup_file_path": kwargs["backup_file_path"],
+            "content": kwargs.get("content"),
             "device_name": kwargs["device_name"],
             "user_name": kwargs["user_name"],
             "deleted": kwargs.get("deleted", False),
@@ -694,7 +696,7 @@ class FakeWriter:
 
     def __call__(self, owner_username, vault_id, path, raw):
         self.written[(owner_username, vault_id, path)] = raw
-        return {"modified_at_ms": self.modified_at_ms, "size_bytes": len(raw), "backup_file_path": "/fake/new.bak"}
+        return {"modified_at_ms": self.modified_at_ms, "size_bytes": len(raw), "backup_content": raw}
 
 
 def test_write_note_writes_plaintext_to_new_file_in_empty_vault():
@@ -864,7 +866,7 @@ def test_write_note_records_a_history_entry():
     assert entry["vault_id"] == "vault1"
     assert entry["path"] == "new.md"
     assert entry["modified_at_ms"] == 999
-    assert entry["backup_file_path"] == "/fake/new.bak"
+    assert entry["backup_file_path"] == "" and entry["content"] is not None  # the bytes go to the database
 
 
 def test_write_note_records_a_change_log_entry():
@@ -914,8 +916,8 @@ class FakeDeleter:
 
     def __call__(self, owner_username, vault_id, path):
         self.calls.append((owner_username, vault_id, path))
-        backup_file_path = "/fake/last-version.bak" if self.file_exists else None
-        return {"backup_file_path": backup_file_path, "deleted_at_ms": self.deleted_at_ms}
+        backup_content = b"0123456789" if self.file_exists else None
+        return {"backup_content": backup_content, "deleted_at_ms": self.deleted_at_ms}
 
 
 def test_delete_note_raises_for_missing_note():
@@ -953,8 +955,8 @@ def test_delete_note_records_last_version_backup_and_tombstone_history_entries()
 
     assert len(repo.add_history_calls) == 2
     last_version_entry, tombstone_entry = repo.add_history_calls
-    assert last_version_entry["backup_file_path"] == "/fake/last-version.bak"
-    assert last_version_entry["content_hash"] == "h1"
+    assert last_version_entry["backup_file_path"] == "" and last_version_entry["content"] == b"0123456789"
+    assert last_version_entry["content_hash"] == hashlib.sha256(b"0123456789").hexdigest()
     assert last_version_entry.get("deleted", False) is False
 
     assert tombstone_entry["deleted"] is True
@@ -992,13 +994,13 @@ def test_delete_note_skips_last_version_backup_when_file_already_absent_on_disk(
 class FakeMover:
     """Stands in for the production move_file callable."""
 
-    def __init__(self, backup_file_path="/fake/renamed.bak"):
+    def __init__(self, backup_content=b"renamed"):
         self.calls = []
-        self.backup_file_path = backup_file_path
+        self.backup_content = backup_content
 
     def __call__(self, owner_username, vault_id, old_path, new_path):
         self.calls.append((owner_username, vault_id, old_path, new_path))
-        return {"backup_file_path": self.backup_file_path}
+        return {"backup_content": self.backup_content}
 
 
 def test_rename_note_raises_when_source_missing():
@@ -1065,14 +1067,14 @@ def test_rename_note_records_a_history_entry_with_related_path():
     repo = FakeRepository()
     repo.seed_file("alice", "vault1", "a.md", content_hash="h1", size_bytes=10, modified_at_ms=5)
 
-    rename_note(repo, "alice", "vault1", "a.md", "b.md", move_file=FakeMover(backup_file_path="/fake/moved.bak"))
+    rename_note(repo, "alice", "vault1", "a.md", "b.md", move_file=FakeMover(backup_content=b"moved"))
 
     assert len(repo.add_history_calls) == 1
     entry = repo.add_history_calls[0]
     assert entry["path"] == "b.md"
     assert entry["related_path"] == "a.md"
     assert entry["content_hash"] == "h1"
-    assert entry["backup_file_path"] == "/fake/moved.bak"
+    assert entry["content"] == b"moved" and entry["backup_file_path"] == ""
 
 
 def test_rename_note_records_a_change_log_tombstone_and_creation_pair():
@@ -1109,27 +1111,25 @@ def test_rename_note_moves_existing_history_entries():
     assert len(moved_history["history"]) == 2  # the pre-existing entry + the rename's own entry
 
 
-def test_delete_note_describes_the_file_it_really_backed_up_when_the_disk_changed_since_the_scan(tmp_path):
-    import hashlib
-    backup = tmp_path / "last.bak"
-    backup.write_bytes(b"edited on the server disk")
+def test_delete_note_describes_the_bytes_it_really_backed_up_when_the_disk_changed_since_the_scan():
+    edited = b"edited on the server disk"
 
     def deleter(owner, vault_id, path):
-        return {"backup_file_path": str(backup), "deleted_at_ms": 999, "size_bytes": 25, "modified_at_ms": 5_000_000}
+        return {"backup_content": edited, "deleted_at_ms": 999, "modified_at_ms": 5_000_000}
 
     repo = FakeRepository()
     repo.seed_file("alice", "vault1", "a.md", modified_at_ms=1, size_bytes=10, content_hash="stale")
     delete_note(repo, "alice", "vault1", "a.md", delete_file=deleter)
     entry = repo.add_history_calls[0]
-    assert (entry["modified_at_ms"], entry["size_bytes"]) == (5_000_000, 25)
-    assert entry["content_hash"] == hashlib.sha256(b"edited on the server disk").hexdigest()
+    assert (entry["modified_at_ms"], entry["size_bytes"]) == (5_000_000, len(edited))
+    assert entry["content_hash"] == hashlib.sha256(edited).hexdigest() and entry["content"] == edited
 
 
-def test_delete_note_keeps_the_stored_record_when_the_file_is_still_that_version(tmp_path):
+def test_delete_note_keeps_the_stored_time_when_the_file_is_still_that_version():
     def deleter(owner, vault_id, path):
-        return {"backup_file_path": str(tmp_path / "missing.bak"), "deleted_at_ms": 999, "size_bytes": 10, "modified_at_ms": 1}
+        return {"backup_content": b"0123456789", "deleted_at_ms": 999, "modified_at_ms": 1}
 
     repo = FakeRepository()
     repo.seed_file("alice", "vault1", "a.md", modified_at_ms=1, size_bytes=10, content_hash="h1")
-    delete_note(repo, "alice", "vault1", "a.md", delete_file=deleter)  # no re-hash: the backup file isn't even read
-    assert repo.add_history_calls[0]["content_hash"] == "h1"
+    delete_note(repo, "alice", "vault1", "a.md", delete_file=deleter)
+    assert repo.add_history_calls[0]["modified_at_ms"] == 1

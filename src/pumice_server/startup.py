@@ -23,6 +23,10 @@ def parse_args(argv=None):
     parser.add_argument("--init-schema-only", action="store_true",
                         help="Create this version's schema in an empty database and exit -- seeds nothing "
                              "(no admin row), so a data-only dump of an older version can be loaded into it")
+    parser.add_argument("--migrate-history-to-db", action="store_true",
+                        help="Move the notes' (.md) history versions that an older release kept as .bak files "
+                             "into the database, then exit. The .bak files are left in place (delete them once "
+                             "the history is checked); other files' old versions stay readable from their files")
     return parser.parse_args(argv)
 
 
@@ -31,6 +35,13 @@ def prepare(args, repository) -> bool:
     stops here without seeding anything. A normal start makes sure the admin account exists."""
     if args.init_schema_only:
         logger.info("Schema created (--init-schema-only): nothing seeded, not serving.")
+        return False
+    if args.migrate_history_to_db:
+        from .history_store import migrate_history_to_db
+        counts = migrate_history_to_db(repository)
+        logger.info("History migration finished: %(moved)d moved, %(missing)d without a file, "
+                    "%(too_big)d too big, %(other)d not notes, %(already)d already in the database, "
+                    "%(failed)d failed", counts)
         return False
     # An admin account must exist from the moment the server is deployed -- there's no
     # self-service signup (accounts are only ever created by an admin, via

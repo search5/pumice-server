@@ -291,7 +291,7 @@ def test_search_by_frontmatter_dispatch_passes_args_and_uses_injected_reader():
 
 
 def _fake_write_vault_file(_owner, _vault_id, _path, raw):
-    return {"modified_at_ms": 1, "size_bytes": len(raw), "backup_file_path": "/fake/x.bak"}
+    return {"modified_at_ms": 1, "size_bytes": len(raw), "backup_content": raw}
 
 
 def test_write_note_dispatch_requires_vault_id_path_and_content():
@@ -358,7 +358,7 @@ def test_write_note_dispatch_passes_optional_password_through():
 
 
 def _fake_delete_vault_file(_owner, _vault_id, _path):
-    return {"backup_file_path": "/fake/last.bak", "deleted_at_ms": 42}
+    return {"backup_content": b"last", "deleted_at_ms": 42}
 
 
 def test_delete_note_dispatch_requires_vault_id_and_path():
@@ -389,7 +389,7 @@ def test_delete_note_dispatch_passes_args_and_uses_injected_deleter():
 
 
 def _fake_move_vault_file(_owner, _vault_id, _old_path, _new_path):
-    return {"backup_file_path": "/fake/moved.bak"}
+    return {"backup_content": b"moved"}
 
 
 def test_rename_note_dispatch_requires_vault_id_old_path_and_new_path():

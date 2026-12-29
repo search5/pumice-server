@@ -1,5 +1,4 @@
-"""Coverage-focused tests for SyncServiceServicer's less-exercised branches: the _backup_file
-hardlink-fallback helper, _verify_vault_access's auth-failure/invalid-vault-id paths,
+"""Coverage-focused tests for SyncServiceServicer's less-exercised branches: _verify_vault_access's auth-failure/invalid-vault-id paths,
 _scan_and_merge's directory/file exclusion + error-handling branches, _delete_on_server's main
 branches, and Delta()'s deletion/hash-comparison/ValueError branches.
 
@@ -29,7 +28,7 @@ from pumice_server import wire_types
 from pumice_server import service as service_mod
 from pumice_server.change_notifier import ChangeNotifier
 from pumice_server.repository import SqlAlchemyMetadataRepository
-from pumice_server.service import SyncServiceServicer, _backup_file
+from pumice_server.service import SyncServiceServicer
 
 
 @pytest.fixture
@@ -62,26 +61,6 @@ class FakeContext:
 
 def make_servicer(tmp_path, repo, **kwargs):
     return SyncServiceServicer(data_dir=str(tmp_path), repository=repo, **kwargs)
-
-
-# ─── _backup_file (lines 34-35) ──────────────────────────────────────────────────────────────
-
-def test_backup_file_falls_back_to_copy_when_hardlink_fails(tmp_path, monkeypatch):
-    src = tmp_path / "src.txt"
-    src.write_text("hello world")
-    dst = tmp_path / "dst.txt"
-
-    def raising_link(*args, **kwargs):
-        raise OSError("cross-device link not permitted")
-
-    monkeypatch.setattr(os, "link", raising_link)
-
-    _backup_file(str(src), str(dst))
-
-    assert dst.exists()
-    assert dst.read_text() == "hello world"
-    # A real copy (not a hardlink) was made -- distinct inodes.
-    assert os.stat(str(src)).st_ino != os.stat(str(dst)).st_ino
 
 
 # ─── _verify_vault_access (lines 74-94) ──────────────────────────────────────────────────────
@@ -255,23 +234,18 @@ def test_scan_and_merge_skips_file_and_logs_warning_when_hashing_fails(tmp_path,
     assert "good.md" in merged
 
 
-def test_scan_and_merge_continues_when_first_scan_backup_fails(tmp_path, repo, monkeypatch):
+def test_scan_and_merge_continues_when_the_first_scan_cant_read_the_note_for_history(tmp_path, repo, monkeypatch):
     servicer = make_servicer(tmp_path, repo)
     vault_path = tmp_path / "vaults" / "alice" / "vault1"
     vault_path.mkdir(parents=True)
     (vault_path / "note.md").write_text("v1")
-
-    def raising_backup(src, dst, **_):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(service_mod, "_backup_file", raising_backup)
+    monkeypatch.setattr(service_mod, "_read_note_for_history", lambda *a, **k: None)
 
     merged = servicer._scan_and_merge(str(vault_path), "alice", "vault1")
 
-    # The backup failure is swallowed -- the file's metadata is still recorded normally.
+    # No history version, but the file's metadata is still recorded normally.
     assert "note.md" in merged
     assert merged["note.md"]["is_deleted"] is False
-    # ... but since _backup_file raised before add_history was reached, no history row exists.
     assert repo.get_history("alice", "vault1", "note.md") == []
 
 
@@ -345,29 +319,32 @@ def test_delete_on_server_without_old_meta_falls_back_to_stat_and_hash(tmp_path,
     assert version_row["size_bytes"] == len("content")
 
 
-def test_delete_on_server_refuses_when_its_backup_fails(tmp_path, repo, monkeypatch):
+def test_delete_on_server_refuses_when_the_note_cant_be_read_for_its_history(tmp_path, repo, monkeypatch):
+    import builtins
     servicer = make_servicer(tmp_path, repo)
     vault_path = tmp_path / "vaults" / "alice" / "vault1"
     vault_path.mkdir(parents=True)
     file_path = vault_path / "note.md"
     file_path.write_text("content")
+    real_open = builtins.open
 
-    def raising_backup(src, dst):
-        raise OSError("disk full")
+    def unreadable(path, *a, **k):
+        if str(path) == str(file_path):
+            raise OSError("input/output error")
+        return real_open(path, *a, **k)
 
-    monkeypatch.setattr(service_mod, "_backup_file", raising_backup)
-
+    monkeypatch.setattr(builtins, "open", unreadable)
     servicer._delete_on_server(
         str(vault_path), "alice", "vault1", "note.md", None,
         c_time=10, s_time=20, device_name="dev1", user_name="user1",
     )
+    monkeypatch.undo()
 
-    # Round 40: without its backup the delete would leave no copy anywhere, so it's refused --
-    # the file stays and no tombstone is written.
+    # Without its copy the delete would leave nothing anywhere, so it's refused: the file stays
+    # and no tombstone is written.
     assert file_path.exists()
     stored = repo.load_one("alice", "vault1", "note.md")
     assert stored is None or stored["is_deleted"] is False
-    # No history rows since the backup step raised before add_history ran.
     assert repo.get_history("alice", "vault1", "note.md") == []
 
 

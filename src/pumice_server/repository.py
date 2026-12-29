@@ -1,7 +1,9 @@
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+import base64
 import json
 import logging
+import secrets
 import time
 import uuid
 from typing import Callable, Dict, Any, Optional
@@ -16,7 +18,8 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool, StaticPool
-from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
+from sqlalchemy.dialects import mysql as mysql_types
+from sqlalchemy.types import LargeBinary, VARBINARY, VARCHAR, TypeDecorator
 
 from .vault_paths import is_plain_owner_name
 
@@ -114,6 +117,35 @@ class Utf8Bytes(TypeDecorator):
         return value
 
 
+class HistoryContent(TypeDecorator):
+    """The bytes of one history version. PostgreSQL BYTEA, SQLite BLOB, MySQL/MariaDB LONGBLOB. CUBRID:
+    a VARCHAR holding base64 (its BLOB lives in an external file store and hangs on a plain insert;
+    its VARCHAR takes 1 GiB)."""
+
+    impl = LargeBinary
+    cache_ok = True
+    CUBRID_LENGTH = 1073741823
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name in ("mysql", "mariadb"):
+            return dialect.type_descriptor(mysql_types.LONGBLOB())
+        if dialect.name == "cubrid":
+            return dialect.type_descriptor(String(self.CUBRID_LENGTH))
+        return dialect.type_descriptor(LargeBinary())
+
+    def process_bind_param(self, value, dialect):
+        if value is not None and dialect.name == "cubrid":
+            return base64.b64encode(value).decode("ascii")
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        if dialect.name == "cubrid":
+            return base64.b64decode(value)
+        return bytes(value)
+
+
 class _CubridExactVarchar(VARCHAR):
     """VARCHAR with CUBRID's binary collation (the generic compiler would quote the name)."""
 
@@ -188,7 +220,16 @@ class MetadataRepository(ABC):
     def add_history(self, owner_username: str, vault_id: str, path: str, modified_at_ms: int,
                     size_bytes: int, content_hash: str, backup_file_path: str,
                     device_name: str, user_name: str,
-                    deleted: bool = False, related_path: Optional[str] = None) -> None:
+                    deleted: bool = False, related_path: Optional[str] = None,
+                    content: Optional[bytes] = None) -> None:
+        """`content`: the version's bytes, stored in the database in the same transaction; the row's
+        backup_file_path is then "db:<token>" (the argument is ignored). Without it, the row names
+        a file (an older release's .bak) or nothing (a deletion marker)."""
+        pass
+
+    @abstractmethod
+    def get_history_content(self, owner_username: str, backup_file_path: str) -> Optional[bytes]:
+        """The bytes a "db:<token>" backup_file_path names (None: not there or not that owner's)."""
         pass
 
     @abstractmethod
@@ -728,6 +769,15 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         )
         Index("idx_history_owner_vault_path", self._file_history.c.owner_username,
               self._file_history.c.vault_id, self._file_history.c.path)
+        # The bytes of each version a file_history row names as "db:<token>" (see history_store).
+        self._history_contents = Table("history_contents", self._meta,
+            Column("token", String(64), primary_key=True),
+            Column("owner_username", self._key_type(OWNER_LENGTH), nullable=False),
+            Column("vault_id", self._key_type(VAULT_ID_LENGTH), nullable=False),
+            Column("content", HistoryContent(), nullable=False),
+        )
+        Index("idx_history_contents_owner_vault", self._history_contents.c.owner_username,
+              self._history_contents.c.vault_id)
 
         # Append-only vault-wide change journal (PR1 of #14_옵시디언싱크_정렬_구현계획.md, pumice
         # repo) -- unlike file_history above, this is never rewritten (no rename path-mutation)
@@ -1185,14 +1235,58 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
             self._upsert(conn, self._file_metadata, self._meta_record(owner_username, vault_id, path, meta),
                          ["owner_username", "vault_id", "path"])
 
+    def _insert_history(self, conn, owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
+                        backup_file_path, device_name, user_name, deleted, related_path, content) -> None:
+        if content is not None:
+            token = secrets.token_hex(16)
+            conn.execute(insert(self._history_contents).values(
+                token=token, owner_username=owner_username, vault_id=vault_id, content=bytes(content)))
+            backup_file_path = f"db:{token}"
+        conn.execute(insert(self._file_history).values(**self._history_record(
+            owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
+            backup_file_path, device_name, user_name, deleted, related_path)))
+
     def add_history(self, owner_username: str, vault_id: str, path: str, modified_at_ms: int,
                     size_bytes: int, content_hash: str, backup_file_path: str,
                     device_name: str, user_name: str,
-                    deleted: bool = False, related_path: Optional[str] = None) -> None:
+                    deleted: bool = False, related_path: Optional[str] = None,
+                    content: Optional[bytes] = None) -> None:
         with self._write() as conn:
-            conn.execute(insert(self._file_history).values(**self._history_record(
-                owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
-                backup_file_path, device_name, user_name, deleted, related_path)))
+            self._insert_history(conn, owner_username, vault_id, path, modified_at_ms, size_bytes,
+                                 content_hash, backup_file_path, device_name, user_name, deleted,
+                                 related_path, content)
+
+    def get_history_content(self, owner_username: str, backup_file_path: str) -> Optional[bytes]:
+        if not isinstance(backup_file_path, str) or not backup_file_path.startswith("db:"):
+            return None
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(self._history_contents.c.content).where(
+                    self._history_contents.c.token == backup_file_path[3:],
+                    self._history_contents.c.owner_username == owner_username,
+                )
+            ).fetchone()
+            return row[0] if row else None
+
+    def legacy_history_rows(self, after_history_id: int, limit: int) -> list:
+        """History rows after `after_history_id` (ascending) whose bytes are in a file, for the
+        one-time `--migrate-history-to-db`."""
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(self._file_history).where(self._file_history.c.history_id > after_history_id)
+                .order_by(self._file_history.c.history_id).limit(limit)
+            ).fetchall()
+        return [self._dec_history(dict(r._mapping)) for r in rows]
+
+    def move_history_content_to_db(self, owner_username: str, vault_id: str, history_id: int,
+                                   content: bytes) -> None:
+        """Stores a legacy row's bytes in the database and points the row at them."""
+        token = secrets.token_hex(16)
+        with self._write() as conn:
+            conn.execute(insert(self._history_contents).values(
+                token=token, owner_username=owner_username, vault_id=vault_id, content=bytes(content)))
+            conn.execute(update(self._file_history).where(
+                self._file_history.c.history_id == history_id).values(backup_file_path=f"db:{token}"))
 
     def record_change(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
         with self._write() as conn:
@@ -1789,7 +1883,7 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         """Deletes every file_metadata/file_history row for (owner, vault) and returns the
         removed history rows' backup_file_path list -- this class never touches the filesystem
         itself (see the rest of this file), so the caller (service.py, which already owns
-        _backup_file/finalize_pushed_file's disk I/O) is responsible for actually deleting
+        finalize_pushed_file's disk I/O) is responsible for actually deleting
         those backup files and the vault's own directory.
 
         Also records a tombstone in vault_change_log for every currently-live path before
@@ -1799,13 +1893,19 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         compared against no longer exist at all."""
         with self._write() as conn:
             backup_paths = [
-                self._dec(r.backup_file_path) for r in conn.execute(
-                    select(self._file_history.c.backup_file_path).where(
-                        self._file_history.c.owner_username == owner_username,
-                        self._file_history.c.vault_id == vault_id,
-                    )
-                ).fetchall()
+                p for p in (
+                    self._dec(r.backup_file_path) for r in conn.execute(
+                        select(self._file_history.c.backup_file_path).where(
+                            self._file_history.c.owner_username == owner_username,
+                            self._file_history.c.vault_id == vault_id,
+                        )
+                    ).fetchall()
+                ) if not p.startswith("db:")  # a database row goes with the delete below, not a file
             ]
+            conn.execute(delete(self._history_contents).where(
+                self._history_contents.c.owner_username == owner_username,
+                self._history_contents.c.vault_id == vault_id,
+            ))
 
             live_paths = conn.execute(
                 select(self._file_metadata.c.path).where(
@@ -2048,10 +2148,11 @@ class _SqlAlchemyBatch:
     def add_history(self, owner_username: str, vault_id: str, path: str, modified_at_ms: int,
                     size_bytes: int, content_hash: str, backup_file_path: str,
                     device_name: str, user_name: str,
-                    deleted: bool = False, related_path: Optional[str] = None) -> None:
-        self._conn.execute(insert(self._repo._file_history).values(**self._repo._history_record(
-            owner_username, vault_id, path, modified_at_ms, size_bytes, content_hash,
-            backup_file_path, device_name, user_name, deleted, related_path)))
+                    deleted: bool = False, related_path: Optional[str] = None,
+                    content: Optional[bytes] = None) -> None:
+        self._repo._insert_history(self._conn, owner_username, vault_id, path, modified_at_ms, size_bytes,
+                                   content_hash, backup_file_path, device_name, user_name, deleted,
+                                   related_path, content)
 
     def record_change(self, owner_username: str, vault_id: str, path: str, meta: Dict[str, Any]) -> None:
         self._conn.execute(insert(self._repo._vault_change_log).values(

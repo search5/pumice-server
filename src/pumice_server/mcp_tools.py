@@ -20,6 +20,7 @@ from typing import Callable, Optional
 
 from . import path_locks
 from .config_merge import is_server_merged_path
+from .history_store import read_backup
 from .vault_paths import resolve_vault_dir, safe_rel_path, unstorable_reason
 from .e2ee import DecryptionError, decrypt, derive_key, encrypt
 
@@ -72,11 +73,6 @@ def list_published_files(repository, owner_username: str, vault_id: str) -> dict
     return {"published_files": repository.get_published_files(owner_username, vault_id)}
 
 
-def _read_backup_file(path: str) -> bytes:
-    with open(path, "rb") as f:
-        return f.read()
-
-
 def _decrypt_and_encode(raw: bytes, e2ee_password: Optional[str], vault_id: str) -> tuple[str, str]:
     """Shared by read_file_version and read_note: decrypts raw if e2ee_password is given, then
     decodes as UTF-8 text, falling back to base64 for binary content -- but only once a password
@@ -115,8 +111,12 @@ def read_file_version(
     if entry.get("deleted"):
         raise ToolError(f"History entry {history_id} is a deletion tombstone -- there is no content to read")
 
-    reader = read_bytes or _read_backup_file
-    raw = reader(entry["backup_file_path"])
+    if read_bytes is not None:
+        raw = read_bytes(entry["backup_file_path"])
+    else:
+        raw = read_backup(repository, owner_username, entry)
+        if raw is None:
+            raise ToolError(f"The stored content of history entry {history_id} is not there any more")
     content, encoding = _decrypt_and_encode(raw, e2ee_password, entry["vault_id"])
     return {"path": entry["path"], "content": content, "encoding": encoding}
 
@@ -381,7 +381,7 @@ def _store_note(repository, owner_username: str, vault_id: str, path: str, raw: 
     with repository.batch() as batch:
         batch.save_one(owner_username, vault_id, path, meta)
         batch.record_change(owner_username, vault_id, path, meta)
-    if write_result.get("backup_file_path"):  # none if the backup failed (logged, see the writer)
+    if write_result.get("backup_content") is not None:  # none for a file with no history (see the writer)
         repository.add_history(
             owner_username=owner_username,
             vault_id=vault_id,
@@ -389,7 +389,8 @@ def _store_note(repository, owner_username: str, vault_id: str, path: str, raw: 
             modified_at_ms=write_result["modified_at_ms"],
             size_bytes=write_result["size_bytes"],
             content_hash=content_hash,
-            backup_file_path=write_result["backup_file_path"],
+            backup_file_path="",
+            content=write_result["backup_content"],
             device_name="MCP",
             user_name=owner_username,
         )
@@ -415,28 +416,23 @@ def _delete_note_unlocked(
 
     delete_result = delete_file(owner_username, vault_id, path)
     deleted_at_ms = delete_result["deleted_at_ms"]
-    backup_file_path = delete_result.get("backup_file_path")
+    backup_content = delete_result.get("backup_content")
 
-    if backup_file_path:
-        # The history row describes the file that was backed up: the stored record only while the
-        # file still is that version (it can have changed on the disk since the last scan).
-        on_disk_size = delete_result.get("size_bytes")
+    if backup_content is not None:
+        # The history row describes the bytes that were read: the stored record's time only while
+        # the file still is that version (it can have changed on the disk since the last scan).
         on_disk_mtime = delete_result.get("modified_at_ms")
-        same_version = (on_disk_size is None or on_disk_size == meta["size_bytes"]) and \
+        same_version = len(backup_content) == meta["size_bytes"] and \
             (on_disk_mtime is None or abs(on_disk_mtime - meta["modified_at_ms"]) <= 1)
-        if same_version:
-            backed_up = (meta["modified_at_ms"], meta["size_bytes"], meta["content_hash"])
-        else:
-            with open(backup_file_path, "rb") as backup_file:
-                backed_up = (on_disk_mtime, on_disk_size, hashlib.sha256(backup_file.read()).hexdigest())
         repository.add_history(
             owner_username=owner_username,
             vault_id=vault_id,
             path=path,
-            modified_at_ms=backed_up[0],
-            size_bytes=backed_up[1],
-            content_hash=backed_up[2],
-            backup_file_path=backup_file_path,
+            modified_at_ms=meta["modified_at_ms"] if same_version else on_disk_mtime,
+            size_bytes=len(backup_content),
+            content_hash=hashlib.sha256(backup_content).hexdigest(),
+            backup_file_path="",
+            content=backup_content,
             device_name="MCP",
             user_name=owner_username,
         )
@@ -482,7 +478,7 @@ def _rename_note_unlocked(
     changed, only its path. A fresh history entry is still recorded at new_path (related_path=
     old_path), matching how a real client-driven rename gets one too (service.py's
     finalize_pushed_file always backs up the just-placed file, even when content is unchanged --
-    cheap since _backup_file hard-links rather than copies). No E2EE handling needed -- moving a
+    the version is the file's own bytes). No E2EE handling needed -- moving a
     file doesn't touch its bytes."""
     old_meta = repository.load_one(owner_username, vault_id, old_path)
     if old_meta is None or old_meta.get("is_deleted"):
@@ -518,8 +514,8 @@ def _rename_note_unlocked(
             "is_deleted": False,
         })
 
-    backup_file_path = move_result.get("backup_file_path")
-    if backup_file_path:
+    backup_content = move_result.get("backup_content")
+    if backup_content is not None:
         repository.add_history(
             owner_username=owner_username,
             vault_id=vault_id,
@@ -527,7 +523,8 @@ def _rename_note_unlocked(
             modified_at_ms=old_meta["modified_at_ms"],
             size_bytes=old_meta["size_bytes"],
             content_hash=old_meta["content_hash"],
-            backup_file_path=backup_file_path,
+            backup_file_path="",
+            content=backup_content,
             device_name="MCP",
             user_name=owner_username,
             related_path=old_path,

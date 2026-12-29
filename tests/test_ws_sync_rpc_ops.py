@@ -163,11 +163,7 @@ def test_history_then_restore_round_trip(tmp_path, repo):
     assert version["relatedPath"] is None
     history_id = version["historyId"]
 
-    # _backup_file hard-links rather than copies (see service.py) -- an in-place write here
-    # (Path.write_text truncates the existing inode) would silently corrupt that shared backup
-    # too, the same way a raw write would in production. Real vault writes always go through a
-    # temp-file + os.rename() instead, which detaches the directory entry onto a fresh inode
-    # and leaves the hard-linked backup's content alone -- mimic that here.
+    # Real vault writes go through a temp file + os.rename(); mimic that here.
     tmp_note = note.with_suffix(".md.tmp")
     tmp_note.write_text("v2 -- overwritten locally")
     tmp_note.replace(note)

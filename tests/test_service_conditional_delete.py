@@ -810,7 +810,6 @@ def test_a_restores_temp_file_is_fresh_so_the_temp_sweep_cant_take_it(tmp_path, 
     import pumice_server.service as service_module
     servicer, note, _ = setup_vault(tmp_path, repo)
     [entry] = repo.get_history("alice", "vault1", "note.md")[:1]
-    os.utime(entry["backup_file_path"], (1000, 1000))  # an old backup
     ages = []
     real_replace = service_module.os.replace
 
@@ -1200,12 +1199,12 @@ def test_the_save_doesnt_stat_files_the_database_already_had(tmp_path, repo, mon
     assert ("fresh.md", True) not in checked
 
 
-def test_a_successful_deltas_first_scan_backups_stay_with_their_history_rows(tmp_path, repo):
+def test_a_successful_deltas_first_scan_keeps_the_note_in_its_history_row(tmp_path, repo):
     servicer, note, _ = setup_vault(tmp_path, repo)
     (note.parent / "new.md").write_text("new")
     delta(servicer, [])
     [row] = [h for h in repo.get_history("alice", "vault1", "new.md") if h["device_name"] == "Server Scan"]
-    assert os.path.exists(row["backup_file_path"])
+    assert repo.get_history_content("alice", row["backup_file_path"]) == b"new"
 
 
 def test_a_users_folder_holding_a_marker_file_is_synced_and_never_swept(tmp_path, repo):
@@ -1422,10 +1421,10 @@ def test_an_unconditional_delete_records_the_version_it_actually_backs_up(tmp_pa
     scanned = repo.load_one("alice", "vault1", "note.md")
     newer = note.parent / "incoming.tmp"
     newer.write_text("a newer version written since the scan")
-    os.replace(newer, note)  # another device's upload (a new file, as an upload does: the first-scan backup keeps the old bytes)
+    os.replace(newer, note)  # another device's upload, after the scan
     note_bytes = note.read_bytes()
     new_hash = hashlib.sha256(note_bytes).hexdigest()
     servicer._delete_on_server(str(note.parent), "alice", "vault1", "note.md", scanned, 1, 1, "dev", "user", None)
     backed_up = [h for h in repo.get_history("alice", "vault1", "note.md")
-                 if h.get("backup_file_path") and open(h["backup_file_path"], "rb").read() == note_bytes]
+                 if repo.get_history_content("alice", h.get("backup_file_path")) == note_bytes]
     assert backed_up and all(h["content_hash"] == new_hash for h in backed_up) and new_hash != server_hash

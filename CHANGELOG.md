@@ -178,6 +178,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **A note's version history is kept in the database.** The bytes of each history version
+  of a note (`.md`) are a row of the new `history_contents` table (created at startup,
+  nothing existing is altered); `file_history.backup_file_path` of such a row is
+  `db:<token>`. The old design hard-linked a `.bak` file per version, which changed with
+  the live file when something outside the server edited it in place, and made the
+  database and the `history/` folder two things to keep in step. Only notes are
+  versioned now (attachments, images and PDFs have no history), and only up to 8 MiB
+  (the MariaDB packet limit): a bigger note syncs as usual without a history version.
+  Writers (sync upload and dedup, the first scan, deletes, the MCP tools) put the version
+  in the same commit as the metadata, so a failed commit leaves neither a row nor an
+  orphan file; a delete whose history row can't be written after the file is gone saves
+  the bytes to `data_dir/history/` and logs the name. History from older releases stays
+  readable from its files; `uv run server --migrate-history-to-db` moves the notes'
+  into the database once (it leaves the `.bak` files). CUBRID stores the bytes as base64
+  in a `VARCHAR` (its BLOB hangs on a plain insert); MariaDB uses `LONGBLOB`, PostgreSQL
+  `BYTEA`.
+
 - **Upgrade note: the server never converts an existing database in place.** At
   startup it only checks that the key and path columns compare exactly
   (PostgreSQL `COLLATE "C"`, CUBRID `utf8_bin`, MySQL/MariaDB `VARBINARY`) and,

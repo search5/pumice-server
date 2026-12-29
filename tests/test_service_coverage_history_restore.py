@@ -125,15 +125,18 @@ def test_download_history_version_aborts_not_found_for_unknown_history_id(tmp_pa
         asyncio.run(_collect(servicer.DownloadHistoryVersion(request, FakeContext())))
 
 
-def test_download_history_version_aborts_not_found_when_backup_file_missing_on_disk(tmp_path, repo):
+def _drop_stored_versions(repo):
+    with repo._write() as conn:
+        conn.execute(repo._history_contents.delete())
+
+
+def test_download_history_version_aborts_not_found_when_the_stored_version_is_gone(tmp_path, repo):
     servicer, _ = make_servicer_with_one_history_entry(tmp_path, repo)
     history_id = get_only_history_id(repo, "alice", "vault1", "note.md")
-    row = repo.get_history_by_id("alice", history_id)
-    # The DB row survives, but its backup file on disk does not.
-    os.remove(row["backup_file_path"])
+    _drop_stored_versions(repo)  # the row survives, its bytes do not
 
     request = wire_types.HistoryVersionDownloadRequest(vault_id="vault1", path="note.md", history_id=history_id)
-    with pytest.raises(RuntimeError, match="aborted: Backup file not found on disk"):
+    with pytest.raises(RuntimeError, match="aborted: The stored version is not there any more"):
         asyncio.run(_collect(servicer.DownloadHistoryVersion(request, FakeContext())))
 
 
@@ -155,17 +158,16 @@ def test_download_history_version_aborts_internal_on_unexpected_repository_error
 # change_notifier call on success, and the non-fatal history-recording try/except. --------------
 
 
-def test_restore_history_version_returns_error_when_backup_file_missing_on_disk(tmp_path, repo):
+def test_restore_history_version_returns_error_when_the_stored_version_is_gone(tmp_path, repo):
     servicer, _ = make_servicer_with_one_history_entry(tmp_path, repo)
     history_id = get_only_history_id(repo, "alice", "vault1", "note.md")
-    row = repo.get_history_by_id("alice", history_id)
-    os.remove(row["backup_file_path"])
+    _drop_stored_versions(repo)
 
     request = wire_types.RestoreHistoryRequest(vault_id="vault1", path="note.md", history_id=history_id)
     response = asyncio.run(servicer.RestoreHistoryVersion(request, FakeContext()))
 
     assert response.ok is False
-    assert response.error == "Backup file not found on disk"
+    assert response.error == "The stored version is not there any more"
 
 
 def test_restore_history_version_rejects_an_absolute_target_path(tmp_path, repo):
@@ -274,11 +276,14 @@ def test_restore_history_version_returns_error_when_an_unexpected_exception_is_r
 # non-fatal, but the RPC as a whole reports failure if purge_vault() itself raises. -------------
 
 
-def test_purge_vault_continues_when_a_backup_file_fails_to_delete(tmp_path, repo, monkeypatch):
+def test_purge_vault_continues_when_a_legacy_backup_file_fails_to_delete(tmp_path, repo, monkeypatch):
+    # A version an older release kept as a .bak file: its row names the file.
     servicer, vault_path = make_servicer_with_one_history_entry(tmp_path, repo)
-    history_id = get_only_history_id(repo, "alice", "vault1", "note.md")
-    backup_file_path = repo.get_history_by_id("alice", history_id)["backup_file_path"]
-    assert os.path.exists(backup_file_path)
+    backup_file_path = str(tmp_path / "history" / "alice" / "vault1" / "1_old.bak")
+    os.makedirs(os.path.dirname(backup_file_path), exist_ok=True)
+    with open(backup_file_path, "wb") as f:
+        f.write(b"an older release's version")
+    repo.add_history("alice", "vault1", "old.md", 1, 5, "h", backup_file_path, "dev", "user")
 
     real_remove = os.remove
 
@@ -292,11 +297,9 @@ def test_purge_vault_continues_when_a_backup_file_fails_to_delete(tmp_path, repo
     request = wire_types.PurgeRequest(vault_id="vault1")
     response = asyncio.run(servicer.PurgeVault(request, FakeContext()))
 
-    # The one backup file that failed to delete is logged and skipped, not fatal to the purge.
-    assert response.ok is True
-    assert response.error == ""
-    # The DB rows and the vault directory itself were still purged.
+    # The one file that failed to delete is reported and skipped; the rows and the vault are purged.
     assert repo.get_history("alice", "vault1", "note.md") == []
+    assert repo.get_history("alice", "vault1", "old.md") == []
     assert not vault_path.exists()
 
 

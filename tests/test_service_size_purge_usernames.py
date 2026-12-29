@@ -72,7 +72,7 @@ def test_purge_vault_deletes_files_history_backups_and_metadata(tmp_path, repo):
     history_rows = repo.get_history("alice", "vault1", "note.md")
     assert len(history_rows) == 1
     backup_path = history_rows[0]["backup_file_path"]
-    assert os.path.exists(backup_path)  # sanity check before purge
+    assert repo.get_history_content("alice", backup_path) == b"hello"  # sanity check before purge
 
     response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), FakeContext()))
 
@@ -81,7 +81,7 @@ def test_purge_vault_deletes_files_history_backups_and_metadata(tmp_path, repo):
     assert repo.load_all("alice", "vault1") == {}
     assert repo.get_history("alice", "vault1", "note.md") == []
     assert not vault_path.exists()
-    assert not os.path.exists(backup_path)
+    assert repo.get_history_content("alice", backup_path) is None  # the stored versions went with the rows
 
 
 def test_purge_vault_only_affects_the_calling_owner_and_vault(tmp_path, repo):

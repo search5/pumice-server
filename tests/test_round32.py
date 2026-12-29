@@ -262,18 +262,22 @@ def test_a_delete_whose_history_fails_keeps_the_backup(tmp_path, monkeypatch):
 
 # Round 40 ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_delete_whose_backup_fails_is_refused(tmp_path, monkeypatch):
+def test_a_delete_whose_note_cant_be_read_is_refused(tmp_path, monkeypatch):
+    import builtins
     import hashlib
-    import pumice_server.service as service_mod
     from test_service_conditional_delete import delta, tombstone
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
+    real_open = builtins.open
 
-    def no_backup(*a, **k):
-        raise OSError("disk full")
+    def unreadable(path, *a, **k):
+        if str(path) == str(note):
+            raise OSError("input/output error")
+        return real_open(path, *a, **k)
 
-    monkeypatch.setattr(service_mod, "_backup_file", no_backup)
+    monkeypatch.setattr(builtins, "open", unreadable)
     delta(servicer, [tombstone(base_hash=hashlib.sha256(b"server version").hexdigest())])
+    monkeypatch.undo()
     assert note.exists()
     assert r.load_one("alice", "vault1", "note.md")["is_deleted"] is False
 
@@ -330,24 +334,6 @@ def test_a_non_string_hash_is_no_hash():
 
 # Round 41 ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_refused_delete_leaves_another_versions_backup_alone(tmp_path, monkeypatch):
-    # (Round 44: a copy cut short is _backup_file's own to remove -- round 42; a name already
-    # taken belongs to another version, which the refusal must not touch.)
-    import hashlib
-    import pumice_server.service as service_mod
-    from test_service_conditional_delete import delta, tombstone
-    r = _repo()
-    servicer, note, _ = setup_vault(tmp_path, r)
-    monkeypatch.setattr(service_mod.time, "time", lambda: 1.0)
-    monkeypatch.setattr(service_mod.secrets, "token_hex", lambda n: "abcd")
-    taken = tmp_path / "history" / "alice" / "vault1" / "1000_abcd.bak"
-    taken.parent.mkdir(parents=True, exist_ok=True)
-    taken.write_text("another version")
-    delta(servicer, [tombstone(base_hash=hashlib.sha256(b"server version").hexdigest())])
-    assert note.exists()
-    assert taken.read_text() == "another version"
-
-
 def test_an_old_part_file_isnt_a_kept_merge_base_version(tmp_path):
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
@@ -368,25 +354,6 @@ def test_only_a_real_true_is_deleted_and_a_path_is_a_string():
 
 
 # Round 42 ─────────────────────────────────────────────────────────────────────────────────────
-
-def test_a_backup_copy_cut_short_is_removed_by_the_backup_itself(tmp_path, monkeypatch):
-    import shutil
-    import pytest
-    import pumice_server.service as service_mod
-    src = tmp_path / "a.md"
-    src.write_text("content")
-    dst = tmp_path / "a.bak"
-    monkeypatch.setattr(os, "link", lambda *a: (_ for _ in ()).throw(OSError("cross-device")))
-
-    def half_copy(s, d, *a, **k):
-        open(d, "wb").write(b"c")
-        raise OSError("disk full")
-
-    monkeypatch.setattr(shutil, "copyfile", half_copy)
-    with pytest.raises(OSError):
-        service_mod._backup_file(str(src), str(dst))
-    assert not dst.exists()
-
 
 def test_a_merge_base_is_only_ever_a_content_hash(tmp_path):
     r = _repo()
@@ -410,24 +377,12 @@ def test_a_long_device_name_doesnt_fail_the_history_insert():
     assert row["device_name"] == "d" * 100 and row["user_name"] == "u" * 100
 
 
-def test_a_backup_never_copies_over_a_name_already_taken(tmp_path):
-    import pytest
-    import pumice_server.service as service_mod
-    src = tmp_path / "a.md"
-    src.write_text("new")
-    taken = tmp_path / "a.bak"
-    taken.write_text("an older version")
-    with pytest.raises(FileExistsError):
-        service_mod._backup_file(str(src), str(taken))
-    assert taken.read_text() == "an older version"
-
-
-def test_a_failed_upload_batch_keeps_its_backup(tmp_path, monkeypatch):
-    # (Round 45: the commit may have gone through though the call raised -- a row may point at
-    # it. An orphan is removed by a purge, with the vault's history folder.)
+def test_a_failed_upload_batch_leaves_no_history_and_no_file(tmp_path, monkeypatch):
+    # The version's bytes are in the database, in the same commit as the metadata: a failed batch
+    # leaves neither a row nor an orphan file under history/.
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
-    before = set((tmp_path / "history").rglob("*.bak"))
+    before = len(r.get_history("alice", "vault1", "note.md"))
 
     def broken_batch():
         raise RuntimeError("db gone")
@@ -438,29 +393,11 @@ def test_a_failed_upload_batch_keeps_its_backup(tmp_path, monkeypatch):
                                     __import__("hashlib").sha256(b"v2").hexdigest(), "dev", "user")
     except Exception:
         pass
-    assert len(set((tmp_path / "history").rglob("*.bak")) - before) == 1
+    assert len(r.get_history("alice", "vault1", "note.md")) == before
+    assert not list((tmp_path / "history").rglob("*.bak"))
 
 
 # Round 44 ─────────────────────────────────────────────────────────────────────────────────────
-
-def test_an_mcp_backup_never_copies_over_a_name_already_taken(tmp_path, monkeypatch):
-    import pytest
-    import pumice_server.mcp_resource as mcp_mod
-    from pumice_server.mcp_resource import McpResource
-    res = McpResource(_repo(), str(tmp_path))
-    src = tmp_path / "a.md"
-    src.write_text("new")
-    backup_dir = tmp_path / "history" / "alice" / "v"
-    backup_dir.mkdir(parents=True)
-    monkeypatch.setattr(mcp_mod.time, "time", lambda: 1.0)
-    monkeypatch.setattr(mcp_mod.secrets, "token_hex", lambda n: "abcd")
-    taken = backup_dir / "1000_abcd.bak"
-    taken.write_text("an older version")
-    with pytest.raises(FileExistsError):
-        res._backup_vault_file("alice", "v", str(src))
-    assert taken.read_text() == "an older version"
-
-
 
 # Round 45 ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -472,18 +409,6 @@ def test_purge_removes_backups_no_row_names(tmp_path):
     orphan.write_text("a deleted note's only copy")
     asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
     assert not orphan.exists()
-
-
-def test_a_backup_copy_whose_metadata_cant_be_set_is_kept(tmp_path, monkeypatch):
-    import shutil
-    import pumice_server.service as service_mod
-    src = tmp_path / "a.md"
-    src.write_text("content")
-    dst = tmp_path / "a.bak"
-    monkeypatch.setattr(os, "link", lambda *a: (_ for _ in ()).throw(OSError("cross-device")))
-    monkeypatch.setattr(shutil, "copystat", lambda *a, **k: (_ for _ in ()).throw(PermissionError("no chmod")))
-    service_mod._backup_file(str(src), str(dst))
-    assert dst.read_text() == "content"
 
 
 def test_a_delete_of_a_file_it_cant_stat_is_refused(tmp_path, monkeypatch):

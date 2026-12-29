@@ -36,18 +36,13 @@ def test_a_walk_records_the_generation_it_saw(tmp_path):
     assert servicer._scan_walk(str(note.parent), "alice", "vault1")[3] == 7
 
 
-def test_restoring_a_merged_settings_file_keeps_its_merge_base(tmp_path):
+def test_restoring_onto_a_merged_settings_file_keeps_its_merge_base(tmp_path):
+    # Settings files have no history of their own (only notes do); a note's version can still be
+    # restored onto one with an explicit path.
     r = _repo()
     servicer, note, _ = setup_vault(tmp_path, r)
-    cfg = note.parent / ".obsidian" / "community-plugins.json"
-    cfg.parent.mkdir()
-    cfg.write_text('["a"]')
-    servicer._scan_and_merge(str(note.parent), "alice", "vault1")
-    [entry] = r.get_history("alice", "vault1", ".obsidian/community-plugins.json")
+    [entry] = r.get_history("alice", "vault1", "note.md")[:1]
     base_dir = servicer._merge_base_dir("alice", "vault1", ".obsidian/community-plugins.json")
-    if os.path.isdir(base_dir):
-        for f in os.listdir(base_dir):
-            os.remove(os.path.join(base_dir, f))
     response = asyncio.run(servicer.RestoreHistoryVersion(wire_types.RestoreHistoryRequest(
         vault_id="vault1", path=".obsidian/community-plugins.json", history_id=entry["history_id"]), FakeContext()))
     assert response.ok

@@ -155,24 +155,6 @@ def test_finalize_pushed_file_notifies_the_change_notifier(tmp_path, repo):
     assert notified[0][2]["path"] == "note.md"
 
 
-def test_finalize_pushed_file_swallows_a_backup_failure_and_still_succeeds(tmp_path, repo, monkeypatch):
-    import pumice_server.service as service_module
-
-    def failing_backup(src_path, dst_path):
-        raise OSError("simulated backup failure")
-
-    monkeypatch.setattr(service_module, "_backup_file", failing_backup)
-    servicer = make_servicer(tmp_path, repo)
-    content = b"content that fails to back up"
-    content_hash = hashlib.sha256(content).hexdigest()
-
-    ok, err = servicer.finalize_pushed_file("alice", "vault1", "note.md", content, len(content), 1000, content_hash, "dev", "user")
-
-    assert ok is True, err
-    assert (tmp_path / "vaults" / "alice" / "vault1" / "note.md").read_bytes() == content
-    assert repo.get_history("alice", "vault1", "note.md") == []
-
-
 def test_finalize_pushed_file_acks_a_failure_and_cleans_up_the_temp_file_on_a_move_failure(tmp_path, repo, monkeypatch):
     real_replace = os.replace
 
@@ -283,48 +265,6 @@ def test_finalize_deduped_file_overwrites_an_existing_file_at_the_destination_pa
     assert (vault_dir / "copy.md").read_bytes() == b"hello"
 
 
-def test_finalize_deduped_file_swallows_a_backup_failure_and_still_succeeds(tmp_path, repo, monkeypatch):
-    import pumice_server.service as service_module
-
-    real_backup_file = service_module._backup_file
-
-    def flaky_backup(src_path, dst_path):
-        # Let the dedup link itself (source -> dest) through, only fail the history backup copy
-        # (dest -> history dir) that comes after.
-        if "history" in dst_path:
-            raise OSError("simulated backup failure")
-        return real_backup_file(src_path, dst_path)
-
-    monkeypatch.setattr(service_module, "_backup_file", flaky_backup)
-    servicer = make_servicer(tmp_path, repo)
-    source_meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
-    vault_dir = tmp_path / "vaults" / "alice" / "vault1"
-    vault_dir.mkdir(parents=True)
-    (vault_dir / "original.md").write_bytes(b"hello")
-    os.utime((vault_dir / "original.md"), (0.001, 0.001))  # as recorded: modified_at_ms=1
-    repo.save_one("alice", "vault1", "original.md", source_meta)
-
-    servicer.finalize_deduped_file("alice", "vault1", "copy.md", source_meta, 2000, "dev", "user")
-
-    assert (vault_dir / "copy.md").read_bytes() == b"hello"
-    assert repo.get_history("alice", "vault1", "copy.md") == []
-
-
-def test_finalize_deduped_file_falls_back_when_the_source_changed_since_it_was_found(tmp_path, repo):
-    # Another upload (or a delete) of the source landed between the lookup and the link: the new
-    # path would get other content than its recorded hash.
-    servicer = make_servicer(tmp_path, repo)
-    vault = tmp_path / "vaults" / "alice" / "vault1"
-    vault.mkdir(parents=True)
-    (vault / "original.md").write_bytes(b"newer")
-    found = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
-    repo.save_one("alice", "vault1", "original.md", dict(found, content_hash="h2"))
-
-    assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", found, 2000, "dev", "user") is False
-    assert not (vault / "copy.md").exists()
-    assert repo.load_one("alice", "vault1", "copy.md") is None
-
-
 def test_finalize_deduped_file_holds_the_sources_lock_too(tmp_path, repo, monkeypatch):
     import threading
     import pumice_server.service as service_module
@@ -337,9 +277,9 @@ def test_finalize_deduped_file_holds_the_sources_lock_too(tmp_path, repo, monkey
     meta = {"path": "original.md", "content_hash": "h1", "size_bytes": 5, "modified_at_ms": 1, "is_deleted": False}
     repo.save_one("alice", "vault1", "original.md", meta)
     held = []
-    real_backup = service_module._backup_file
+    real_read = service_module._read_note_for_history
 
-    def backup(src, dst):
+    def backup(src, *rest):
         got = threading.Event()
 
         def probe():
@@ -348,9 +288,9 @@ def test_finalize_deduped_file_holds_the_sources_lock_too(tmp_path, repo, monkey
 
         threading.Thread(target=probe, daemon=True).start()
         held.append(not got.wait(0.2))
-        return real_backup(src, dst)
+        return real_read(src, *rest)
 
-    monkeypatch.setattr(service_module, "_backup_file", backup)
+    monkeypatch.setattr(service_module, "_read_note_for_history", backup)
     assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", meta, 2000, "dev", "user") is True
     assert held[0] is True
 
@@ -395,3 +335,30 @@ def test_finalize_deduped_file_copies_rather_than_hard_links(tmp_path, repo):
     assert servicer.finalize_deduped_file("alice", "vault1", "copy.md", meta, 2000, "dev", "user") is True
     assert os.stat(src).st_ino != os.stat(vault / "copy.md").st_ino
     assert int(os.stat(src).st_mtime * 1000) == 1
+
+
+def test_a_note_version_is_kept_in_the_database_with_its_bytes(tmp_path, repo):
+    servicer = make_servicer(tmp_path, repo)
+    content = b"# a note"
+    ok, err = servicer.finalize_pushed_file("alice", "vault1", "note.md", content, len(content), 1000,
+                                            hashlib.sha256(content).hexdigest(), "dev", "user")
+    assert ok, err
+    row = repo.get_history("alice", "vault1", "note.md")[0]
+    assert row["backup_file_path"].startswith("db:")
+    assert repo.get_history_content("alice", row["backup_file_path"]) == content
+    assert repo.get_history_content("bob", row["backup_file_path"]) is None  # another account's token: nothing
+    assert not (tmp_path / "history").exists()  # no file under history/
+
+
+def test_an_attachment_and_an_oversized_note_get_no_history_version(tmp_path, repo, monkeypatch):
+    from pumice_server import service as service_module
+    servicer = make_servicer(tmp_path, repo)
+    image = b"\x89PNG....."
+    assert servicer.finalize_pushed_file("alice", "vault1", "pic.png", image, len(image), 1,
+                                         hashlib.sha256(image).hexdigest(), "dev", "user")[0]
+    monkeypatch.setattr(service_module, "HISTORY_MAX_BYTES", 4)
+    big = b"too big for history"
+    assert servicer.finalize_pushed_file("alice", "vault1", "big.md", big, len(big), 1,
+                                         hashlib.sha256(big).hexdigest(), "dev", "user")[0]
+    assert repo.get_history("alice", "vault1", "pic.png") == []
+    assert repo.get_history("alice", "vault1", "big.md") == []

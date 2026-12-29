@@ -16,7 +16,8 @@ from urllib.parse import unquote
 from . import path_locks, wire_types
 from .change_notifier import diff_changed_files
 from .config_merge import is_server_merged_path, merge_config_bytes
-from .history_policy import is_history_excluded_path
+from .history_policy import HISTORY_MAX_BYTES, is_history_kept_path
+from .history_store import read_backup
 from .repository import MetadataRepository
 from .status_codes import StatusCode
 
@@ -43,36 +44,22 @@ def calculate_sha256(filepath: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def _backup_file(src_path: str, dst_path: str) -> None:
-    # A hard link is a directory-entry-only operation (no data copy), so it's far cheaper than
-    # shutil.copy2 for backups. It's safe here because the vault write path never edits a file
-    # in place — it always writes to a temp file and os.rename()s it in, so the old inode (and
-    # anything hard-linked to it) is left untouched. Falls back to an actual copy when hard
-    # links aren't available (e.g. history dir on a different filesystem). A copy that fails part
-    # way is removed: no row would ever point at it.
+def _read_note_for_history(full_path: str, expected_hash: Optional[str] = None) -> Optional[bytes]:
+    """The bytes of a note to keep as a history version, read whole: None when it is too big for
+    history (HISTORY_MAX_BYTES), can't be read, or isn't the version `expected_hash` names."""
     try:
-        os.link(src_path, dst_path)
-    except FileExistsError:
-        raise  # a name already taken: never copied over (it may be linked to another version)
+        if os.stat(full_path).st_size > HISTORY_MAX_BYTES:
+            return None
+        with open(full_path, "rb") as f:
+            data = f.read(HISTORY_MAX_BYTES + 1)
     except OSError:
-        _copy_whole(src_path, dst_path)
+        return None
+    if len(data) > HISTORY_MAX_BYTES:
+        return None
+    if expected_hash is not None and hashlib.sha256(data).hexdigest() != expected_hash:
+        return None
+    return data
 
-
-def _copy_whole(src_path: str, dst_path: str) -> None:
-    # The bytes, whole or not at all; then the times and mode, best effort (a CIFS/NFS mount can
-    # refuse chmod/utime -- the copy is still a good backup).
-    try:
-        shutil.copyfile(src_path, dst_path)
-    except BaseException:
-        try:
-            os.remove(dst_path)
-        except OSError:
-            pass
-        raise
-    try:
-        shutil.copystat(src_path, dst_path)
-    except OSError:
-        pass
 
 MERGE_BASE_RETENTION_SECONDS = 180 * 24 * 3600  # see _save_merge_base
 DEFAULT_MAX_FILE_SIZE_BYTES = 2 * 1024 ** 3  # 2 GiB -- see max_file_size_bytes below
@@ -384,20 +371,10 @@ class SyncServiceServicer:
                         "is_deleted": False
                     }
 
-                    if not existing and not is_history_excluded_path(file_rel):
-                        try:
-                            timestamp = int(time.time() * 1000)
-                            backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                            os.makedirs(backup_dir, exist_ok=True)
-                            backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
-
-                            _backup_file(full_path, backup_file_path)
-
-                            # Recorded in the locked save (see _scan_save), only if no
-                            # writer recorded the path meanwhile.
-                            first_scan.append((file_rel, mtime_ms, size, content_hash, backup_file_path))
-                        except Exception as backup_err:
-                            logger.error(f"First Scan: Failed to create backup version for {file_rel!r}: {backup_err}")
+                    if not existing and is_history_kept_path(file_rel) and size <= HISTORY_MAX_BYTES:
+                        # Its first history version, recorded in the locked save (see _scan_save)
+                        # only if no writer recorded the path meanwhile; the bytes are read then.
+                        first_scan.append((file_rel, mtime_ms, size, content_hash, full_path))
                 except Exception as e:
                     # Not readable right now (permissions, a lock, a network blip): it isn't
                     # gone, so it keeps what was known -- never a tombstone for every device.
@@ -433,17 +410,11 @@ class SyncServiceServicer:
 
     @staticmethod
     def _discard_first_scan(walk) -> None:
-        # The walk's first-scan backups that no save consumed (the save failed, or the Delta was
-        # cancelled waiting for it): removed, not left in history/ without a row.
+        # The walk's first-scan entries that no save consumed (the save failed, or the Delta was
+        # cancelled waiting for it): dropped; the next scan finds the files again.
         if walk is None:
             return
-        first_scan = walk[2]
-        for entry in first_scan:
-            try:
-                os.remove(entry[4])
-            except OSError:
-                pass
-        first_scan.clear()
+        walk[2].clear()
 
     def _record_first_scan_history(self, owner_username: str, vault_id: str, metadata_files: dict,
                                    first_scan: list) -> None:
@@ -455,13 +426,13 @@ class SyncServiceServicer:
         entries = list(first_scan)
         first_scan.clear()
         with self.repository.batch() as batch:
-            for file_rel, mtime_ms, size, content_hash, backup_file_path in entries:
+            for file_rel, mtime_ms, size, content_hash, full_path in entries:
                 if file_rel in metadata_files:
-                    # Recorded by a writer (or another scan) since the walk: it has its version.
-                    try:
-                        os.remove(backup_file_path)
-                    except OSError:
-                        pass
+                    continue  # recorded by a writer (or another scan) since the walk: it has its version
+                data = _read_note_for_history(full_path, content_hash)
+                if data is None:
+                    # Changed (or gone, or unreadable) since the walk: the next scan sees the new version.
+                    logger.warning(f"First Scan: no history version for {file_rel!r}: it changed or can't be read")
                     continue
                 batch.add_history(
                     owner_username=owner_username,
@@ -470,11 +441,12 @@ class SyncServiceServicer:
                     modified_at_ms=mtime_ms,
                     size_bytes=size,
                     content_hash=content_hash,
-                    backup_file_path=backup_file_path,
+                    backup_file_path="",
                     device_name="Server Scan",
-                    user_name="System"
+                    user_name="System",
+                    content=data,
                 )
-                logger.info(f"First Scan: Backup version created for {file_rel!r} -> {backup_file_path}")
+                logger.info(f"First Scan: history version created for {file_rel!r}")
 
     def _merge_and_save(self, owner_username: str, vault_id: str, metadata_files: dict, current_files: dict,
                         recorded: Optional[list]) -> dict:
@@ -581,6 +553,20 @@ class SyncServiceServicer:
             self.change_notifier.notify_change(owner_username, vault_id, meta)
         return meta
 
+    def _save_recovery_copy(self, owner_username: str, vault_id: str, data: bytes) -> Optional[str]:
+        """When the database can't take a version whose file is already gone: its bytes in a file
+        under data_dir/history/, for recovery by hand. None if even that fails."""
+        try:
+            backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
+            os.makedirs(backup_dir, exist_ok=True)
+            recovery_path = os.path.join(backup_dir, f"{int(time.time() * 1000)}_{secrets.token_hex(4)}.bak")
+            with open(recovery_path, "xb") as f:
+                f.write(data)
+            return recovery_path
+        except OSError as e:
+            logger.error(f"Could not even write a recovery copy: {e}")
+            return None
+
     def _delete_on_server_locked(self, vault_path: str, owner_username: str, vault_id: str, path: str,
                                  old_meta: Optional[dict], c_time: int, s_time: int,
                                  device_name: str, user_name: str, expected_hash: Optional[str]) -> dict:
@@ -627,35 +613,29 @@ class SyncServiceServicer:
                     "content_hash": current_hash, "is_deleted": False,
                 }}
         if present:
-            # Back up the last physical version right before deleting it. A backup that fails
-            # (disk full, permissions, ...) refuses the delete (below): no copy would be left.
-            # Its history rows are only written once the file is actually gone: a refused delete
-            # leaves the history as it was.
+            # A note's last version is read (whole) right before the file is deleted, and kept in
+            # history once the file is actually gone: a refused delete leaves the history as it was.
+            # A note that can't be read refuses the delete (below): no copy would be left. Other
+            # files, and notes too big for history, have no history version.
             backup = None
-            backup_file_path = None
-            try:
-                stat = os.stat(file_path)
-                # The history row describes the file that is copied: the scan's record only when the
-                # file still is that version (an unconditional delete from an older client doesn't
-                # re-check it, so an upload since the scan could have replaced it).
-                same_version = bool(old_meta) and old_meta.get("size_bytes") == stat.st_size and \
-                    abs((old_meta.get("modified_at_ms") or 0) - int(stat.st_mtime * 1000)) <= 1
-                old_mtime = old_meta.get("modified_at_ms") if same_version else int(stat.st_mtime * 1000)
-                old_size = stat.st_size
-                old_hash = old_meta.get("content_hash") if same_version and old_meta.get("content_hash") else calculate_sha256(file_path)
-                timestamp = int(time.time() * 1000)
-                backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                os.makedirs(backup_dir, exist_ok=True)
-                backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
-                _backup_file(file_path, backup_file_path)
-                backup = (old_mtime, old_size, old_hash, timestamp, backup_file_path)
-            except Exception as backup_err:
-                # Without its backup the delete would leave no copy anywhere: refused, so the
-                # client gets the file back (and can delete it again once the backup works).
-                logger.error(f"Failed to create backup before deletion of {path!r}, delete refused: {backup_err}")
-                # (A copy cut short was removed by _backup_file itself; a name already taken is
-                # another version's backup -- left alone.)
-                return {"refused": True, "current": old_meta}
+            if is_history_kept_path(path):
+                try:
+                    stat = os.stat(file_path)
+                    if stat.st_size <= HISTORY_MAX_BYTES:
+                        with open(file_path, "rb") as f:
+                            data = f.read()
+                        # The row describes the bytes that were read: the scan's mtime only while the
+                        # file still is that version (an unconditional delete from an older client
+                        # doesn't re-check it, so an upload since the scan could have replaced it).
+                        same_version = bool(old_meta) and old_meta.get("size_bytes") == len(data) and \
+                            abs((old_meta.get("modified_at_ms") or 0) - int(stat.st_mtime * 1000)) <= 1
+                        old_mtime = old_meta.get("modified_at_ms") if same_version else int(stat.st_mtime * 1000)
+                        backup = (old_mtime, len(data), hashlib.sha256(data).hexdigest(), int(time.time() * 1000), data)
+                except Exception as backup_err:
+                    # Without its copy the delete would leave nothing anywhere: refused, so the
+                    # client gets the file back (and can delete it again once it can be read).
+                    logger.error(f"Failed to read {path!r} for its history before deletion, delete refused: {backup_err}")
+                    return {"refused": True, "current": old_meta}
 
             try:
                 os.remove(file_path)
@@ -663,15 +643,10 @@ class SyncServiceServicer:
                 # Still on disk: no tombstone -- metadata saying "deleted" over a file that's there
                 # would just be undone by the next scan. Refused, so the client gets it back.
                 logger.error(f"Failed to delete file {file_path!r} on delta: {e}")
-                if backup is not None:
-                    try:
-                        os.remove(backup[4])
-                    except OSError:
-                        pass
                 return {"refused": True, "current": old_meta}
 
             if backup is not None:
-                old_mtime, old_size, old_hash, timestamp, backup_file_path = backup
+                old_mtime, old_size, old_hash, timestamp, data = backup
                 try:
                     # Both history rows (the last version + the deletion marker) share one commit.
                     with self.repository.batch() as batch:
@@ -682,11 +657,12 @@ class SyncServiceServicer:
                             modified_at_ms=old_mtime,
                             size_bytes=old_size,
                             content_hash=old_hash,
-                            backup_file_path=backup_file_path,
+                            backup_file_path="",
                             device_name=device_name,
-                            user_name=user_name
+                            user_name=user_name,
+                            content=data,
                         )
-                        logger.info(f"Backup version created before deletion for {path!r} -> {backup_file_path}")
+                        logger.info(f"History version created before deletion for {path!r}")
                         # Record the deletion itself as its own marker in history (same role as
                         # core Sync's "file deleted" entry)
                         batch.add_history(
@@ -702,10 +678,11 @@ class SyncServiceServicer:
                             deleted=True,
                         )
                 except Exception as history_err:
-                    # The file is already gone: its backup is the only copy left. Kept, and named
-                    # here, so it can be recovered by hand.
+                    # The file is already gone and the database didn't take the version: written to
+                    # a file, and named here, so it can be recovered by hand.
+                    saved = self._save_recovery_copy(owner_username, vault_id, data)
                     logger.error(f"Failed to record the deletion of {path!r} in history: {history_err}; "
-                                 f"its last version is kept at {backup_file_path}")
+                                 f"its last version is kept at {saved}")
 
         # Record the server metadata as deleted too
         meta = {
@@ -1133,7 +1110,7 @@ class SyncServiceServicer:
 
             is_new_file = not os.path.exists(current_file_path)
             should_backup = True
-            if is_history_excluded_path(rel_path):
+            if not is_history_kept_path(rel_path) or len(data) > HISTORY_MAX_BYTES:
                 should_backup = False
             elif not is_new_file:
                 old_meta = self.repository.load_one(owner_username, vault_id, rel_path)
@@ -1162,29 +1139,17 @@ class SyncServiceServicer:
                 "is_deleted": False,
             }
 
-            backup_file_path = None
-            if should_backup:
-                try:
-                    timestamp = int(time.time() * 1000)
-                    backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                    os.makedirs(backup_dir, exist_ok=True)
-                    backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
-                    _backup_file(current_file_path, backup_file_path)
-                except Exception as backup_err:
-                    logger.error(f"Failed to create backup version for {rel_path!r}: {backup_err}")
-                    backup_file_path = None
-
-            # A failed batch keeps the backup: the commit may have gone through (a connection
-            # lost on its reply) and a row points at it; if not, a purge removes it with the vault.
+            # The version's bytes go into the database with its row, in the same commit as the
+            # metadata (all or nothing).
             with self.repository.batch() as batch:
                 batch.save_one(owner_username, vault_id, rel_path, meta)
                 batch.record_change(owner_username, vault_id, rel_path, meta)
-                if backup_file_path:
+                if should_backup:
                     batch.add_history(
                         owner_username=owner_username, vault_id=vault_id, path=rel_path,
                         modified_at_ms=modified_at_ms, size_bytes=len(data),
-                        content_hash=calculated_hash, backup_file_path=backup_file_path,
-                        device_name=device_name, user_name=user_name,
+                        content_hash=calculated_hash, backup_file_path="",
+                        device_name=device_name, user_name=user_name, content=data,
                     )
             if self.change_notifier is not None:
                 self.change_notifier.notify_change(owner_username, vault_id, meta)
@@ -1262,29 +1227,21 @@ class SyncServiceServicer:
             "is_deleted": False,
         }
 
-        backup_file_path = None
-        if not is_history_excluded_path(rel_path):
-            try:
-                timestamp = int(time.time() * 1000)
-                backup_dir = os.path.join(self.data_dir, "history", owner_username, vault_id)
-                os.makedirs(backup_dir, exist_ok=True)
-                backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
-                _backup_file(dest_path, backup_file_path)
-            except Exception as backup_err:
-                logger.error(f"Failed to create backup version for deduped {rel_path!r}: {backup_err}")
-                backup_file_path = None
+        history_data = None
+        if is_history_kept_path(rel_path):
+            history_data = _read_note_for_history(dest_path)
+            if history_data is None:
+                logger.warning(f"No history version for deduped {rel_path!r}: too big for history or unreadable")
 
-        # A failed batch keeps the backup: the commit may have gone through (a connection
-        # lost on its reply) and a row points at it; if not, a purge removes it with the vault.
         with self.repository.batch() as batch:
             batch.save_one(owner_username, vault_id, rel_path, meta)
             batch.record_change(owner_username, vault_id, rel_path, meta)
-            if backup_file_path:
+            if history_data is not None:
                 batch.add_history(
                     owner_username=owner_username, vault_id=vault_id, path=rel_path,
                     modified_at_ms=modified_at_ms, size_bytes=meta["size_bytes"],
-                    content_hash=meta["content_hash"], backup_file_path=backup_file_path,
-                    device_name=device_name, user_name=user_name,
+                    content_hash=meta["content_hash"], backup_file_path="",
+                    device_name=device_name, user_name=user_name, content=history_data,
                 )
         if self.change_notifier is not None:
             self.change_notifier.notify_change(owner_username, vault_id, meta)
@@ -1436,9 +1393,9 @@ class SyncServiceServicer:
                 await context.abort(StatusCode.NOT_FOUND, "History version not found")
                 return
 
-            backup_file_path = row["backup_file_path"]
-            if not os.path.exists(backup_file_path):
-                await context.abort(StatusCode.NOT_FOUND, "Backup file not found on disk")
+            version_bytes = await asyncio.to_thread(read_backup, self.repository, owner_username, row)
+            if version_bytes is None:
+                await context.abort(StatusCode.NOT_FOUND, "The stored version is not there any more")
                 return
 
             target_path = request.path if request.path else row["path"]
@@ -1454,18 +1411,14 @@ class SyncServiceServicer:
 
             # 2. Send the data
             sequence = 0
-            with open(backup_file_path, 'rb') as f:
-                while True:
-                    data = f.read(CHUNK_SIZE)
-                    if not data:
-                        break
-                    chunk_data = wire_types.ChunkData(
-                        path=target_path,
-                        sequence=sequence,
-                        data=data
-                    )
-                    yield wire_types.FileChunk(data=chunk_data)
-                    sequence += 1
+            for offset in range(0, len(version_bytes), CHUNK_SIZE):
+                chunk_data = wire_types.ChunkData(
+                    path=target_path,
+                    sequence=sequence,
+                    data=version_bytes[offset:offset + CHUNK_SIZE]
+                )
+                yield wire_types.FileChunk(data=chunk_data)
+                sequence += 1
 
             # 3. Send the EOF
             eof = wire_types.ChunkEOF(
@@ -1488,9 +1441,10 @@ class SyncServiceServicer:
             if not row:
                 return wire_types.RestoreHistoryResponse(ok=False, error="History version not found")
 
-            backup_file_path = row["backup_file_path"]
-            if not os.path.exists(backup_file_path):
-                return wire_types.RestoreHistoryResponse(ok=False, error="Backup file not found on disk")
+            backup_file_path = row["backup_file_path"]  # "db:<token>" or a legacy file: the new row shares it
+            version_bytes = await asyncio.to_thread(read_backup, self.repository, owner_username, row)
+            if version_bytes is None:
+                return wire_types.RestoreHistoryResponse(ok=False, error="The stored version is not there any more")
 
             # 2. Set the restore target path
             target_path = request.path if request.path else row["path"]
@@ -1535,8 +1489,11 @@ class SyncServiceServicer:
                     # Overwrite with a copy, put in place with one os.replace (never removed first).
                     # copyfile, not copy2: a fresh mtime, so the temp-dir sweep (files over an hour
                     # old) can't take it before it lands -- the mtime is set below anyway.
-                    replace_into(vault_path, dest_file_path,
-                                 lambda temp_path: shutil.copyfile(backup_file_path, temp_path), "restore")
+                    def fill_restore(temp_path):
+                        with open(temp_path, "wb") as out:
+                            out.write(version_bytes)
+
+                    replace_into(vault_path, dest_file_path, fill_restore, "restore")
                     # A restore counts as a new change, so mtime has to be set to now — otherwise
                     # the client won't recognize it as newer and won't download it
                     mtime_ms = int(time.time() * 1000)

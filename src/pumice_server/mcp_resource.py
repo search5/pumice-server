@@ -36,7 +36,7 @@ from .mcp_tool_registry import TOOL_DESCRIPTIONS, TOOL_SCHEMAS, dispatch_tool_ca
 from . import mcp_tools
 from . import vault_slots
 from .mcp_tools import ToolError, resolve_vault_file_path
-from .service import _backup_file
+from .history_policy import HISTORY_MAX_BYTES, is_history_kept_path
 from .vault_paths import replace_into, writable_target
 from .request_auth import StreamingAuthError, resolve_owner_username
 
@@ -261,11 +261,9 @@ class McpResource(Resource):
             return f.read()
 
     def _write_vault_file(self, owner_username: str, vault_id: str, path: str, raw: bytes) -> dict:
-        """Writes raw bytes as a note's new current content, then records a history backup --
-        mirrors service.py's own write path exactly (temp-file-then-rename, then hard-link the
-        result into history/): _backup_file's hard-link trick is only safe because a live file is
-        never edited in place, always replaced via a fresh temp file + os.rename(), so a past
-        backup's inode is never mutated retroactively. Deliberately skips service.py's
+        """Writes raw bytes as a note's new current content (a temp file put in place with one
+        os.replace, as service.py's write path does) and hands back the bytes to keep as its
+        history version. Deliberately skips service.py's
         same-hash-skip-backup dedup optimization -- write_note is an occasional agent-driven write,
         not continuous sync traffic, so the extra backup-per-write cost doesn't matter here, and
         skipping the dedup check keeps this simpler."""
@@ -288,53 +286,51 @@ class McpResource(Resource):
         stat = os.stat(final_path)
         modified_at_ms = int(stat.st_mtime * 1000)
         size_bytes = stat.st_size
-        # The disk already changed: a failed backup is logged, not fatal (as sync uploads do) --
-        # the metadata below still records the change.
+        # The version kept in history: this note's bytes (None: not a note, or too big for history).
+        return {"modified_at_ms": modified_at_ms, "size_bytes": size_bytes,
+                "backup_content": raw if is_history_kept_path(path) and len(raw) <= HISTORY_MAX_BYTES else None}
+
+    def _history_bytes(self, path: str, full_path: str) -> Optional[bytes]:
+        """A note's bytes for its history version; None for a file with no history (not a note, too
+        big) or one that can't be read right now (logged: the change itself is still recorded)."""
+        if not is_history_kept_path(path):
+            return None
         try:
-            backup_file_path = self._backup_vault_file(owner_username, vault_id, final_path)
-        except OSError as backup_err:
-            logger.error(f"MCP: failed to back up {final_path}: {backup_err}")
-            backup_file_path = None
-
-        return {"modified_at_ms": modified_at_ms, "size_bytes": size_bytes, "backup_file_path": backup_file_path}
-
-    def _backup_vault_file(self, owner_username: str, vault_id: str, source_path: str) -> str:
-        """Hard-links (or, failing that, copies) source_path into history/ -- shared by
-        _write_vault_file/_delete_vault_file/_move_vault_file, mirroring service.py's
-        _backup_file exactly."""
-        backup_dir = os.path.join(self._data_dir, "history", owner_username, vault_id)
-        os.makedirs(backup_dir, exist_ok=True)
-        timestamp = int(time.time() * 1000)
-        backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
-        _backup_file(source_path, backup_file_path)  # the one rule (never over a taken name)
-        return backup_file_path
+            if os.stat(full_path).st_size > HISTORY_MAX_BYTES:
+                return None
+            with open(full_path, "rb") as f:
+                return f.read()
+        except OSError as e:
+            logger.error(f"MCP: failed to read {full_path} for its history: {e}")
+            return None
 
     def _delete_vault_file(self, owner_username: str, vault_id: str, path: str) -> dict:
         """Backs up the last physical version (if it still exists on disk) then removes it --
         mirrors service.py's _delete_on_server exactly."""
         full_path = resolve_vault_file_path(self._data_dir, owner_username, vault_id, path,
                                                refuse_trailing_space=self._pads, changing=True)
-        backup_file_path = None
+        backup_content = None
         try:
             st = os.stat(full_path)
         except (FileNotFoundError, NotADirectoryError):
             st = None
         except OSError as e:
-            # Can't tell: never a tombstone without the backup and the remove (as sync deletes).
+            # Can't tell: never a tombstone without the version and the remove (as sync deletes).
             raise ToolError(f"Can't read '{path}' right now ({e}); not deleted")
         if st is not None:
             if not stat_module.S_ISREG(st.st_mode):
                 raise ToolError(f"'{path}' is not a note file; not deleted")
-            backup_file_path = self._backup_vault_file(owner_username, vault_id, full_path)
+            if is_history_kept_path(path) and st.st_size <= HISTORY_MAX_BYTES:
+                try:
+                    with open(full_path, "rb") as f:
+                        backup_content = f.read()
+                except OSError as e:
+                    raise ToolError(f"Can't read '{path}' right now ({e}); not deleted")
             try:
                 os.remove(full_path)
             except OSError as e:
-                try:
-                    os.remove(backup_file_path)  # still there: no version to record
-                except OSError:
-                    pass
                 raise ToolError(f"Could not delete '{path}' ({e})")
-        result = {"backup_file_path": backup_file_path, "deleted_at_ms": int(time.time() * 1000)}
+        result = {"backup_content": backup_content, "deleted_at_ms": int(time.time() * 1000)}
         if st is not None:  # what was really backed up (the stored record may be older than the disk)
             result["size_bytes"] = st.st_size
             result["modified_at_ms"] = int(st.st_mtime * 1000)
@@ -366,14 +362,7 @@ class McpResource(Resource):
                 raise ToolError(f"'{new_path}' already exists on disk -- rename_note refuses to overwrite it")
         os.makedirs(os.path.dirname(new_full_path), exist_ok=True)
         os.rename(old_full_path, new_full_path)
-        # The disk already changed: a failed backup is logged, not fatal (as sync uploads do) --
-        # the metadata below still records the change.
-        try:
-            backup_file_path = self._backup_vault_file(owner_username, vault_id, new_full_path)
-        except OSError as backup_err:
-            logger.error(f"MCP: failed to back up {new_full_path}: {backup_err}")
-            backup_file_path = None
-        return {"backup_file_path": backup_file_path}
+        return {"backup_content": self._history_bytes(new_path, new_full_path)}
 
     def _create_session(self, owner_username: str) -> _McpSession:
         client_to_server_send, client_to_server_receive = anyio.create_memory_object_stream(0)

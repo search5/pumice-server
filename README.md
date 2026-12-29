@@ -48,7 +48,7 @@ docker run -d --name pumice-server -p 8080:8080 \
 
 `DATA_DIR` defaults to `/data` in the image (matching the `-v pumice-data:/data` volume above) --
 everything that needs to survive a restart lives there: the DB (when `DB_TYPE=sqlite`), synced
-vault content, version-history backups, and published sites. All other settings still come from
+vault content, and published sites (a note's version history is in the database). All other settings still come from
 `.env`/`--env-file`, never baked into the image.
 
 #### Docker Compose
@@ -106,6 +106,14 @@ one-time backup and reload of the data:
   `ALTER TABLE vault_change_log AUTO_INCREMENT = <max(change_id)+1>;`
   `ALTER TABLE vault_shares AUTO_INCREMENT = <max(id)+1>;`
   Then start the server as usual.
+
+**Version history moved into the database.** A note's (`.md`) history versions are rows of the new
+`history_contents` table (created when the server starts), not `.bak` files under `data_dir/history/`;
+only notes up to 8 MiB are versioned (attachments and larger notes have no history). Versions an
+older release kept as files stay readable. To move the notes' old versions into the database, run
+once `uv run server --migrate-history-to-db` (it leaves the `.bak` files; delete
+`data_dir/history/` yourself once the history looks right). Back up the database as before: it now
+holds the history too.
 
 Future schema changes are planned as versioned Alembic migrations.
 

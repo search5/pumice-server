@@ -48,8 +48,8 @@ docker run -d --name pumice-server -p 8080:8080 \
 ```
 
 이미지 안에서 `DATA_DIR`은 기본값이 `/data`입니다 (위 `-v pumice-data:/data` 볼륨과 대응) --
-재시작 후에도 남아있어야 하는 것들(DB(`DB_TYPE=sqlite`일 때), 동기화된 vault 내용, 버전 히스토리
-백업, 퍼블리시된 사이트)이 전부 여기 저장됩니다. 그 외 설정은 전부 `.env`/`--env-file`에서
+재시작 후에도 남아있어야 하는 것들(DB(`DB_TYPE=sqlite`일 때), 동기화된 vault 내용,
+퍼블리시된 사이트(노트의 버전 히스토리는 DB에 있습니다))이 전부 여기 저장됩니다. 그 외 설정은 전부 `.env`/`--env-file`에서
 오며, 이미지에 미리 박아넣지 않습니다.
 
 #### Docker Compose
@@ -108,6 +108,14 @@ CUBRID 서비스는 비어있는 상태로 시작합니다 -- 기존에 이미 �
   `ALTER TABLE vault_change_log AUTO_INCREMENT = <max(change_id)+1>;`
   `ALTER TABLE vault_shares AUTO_INCREMENT = <max(id)+1>;`
   그 뒤 평소처럼 서버를 시작합니다.
+
+**버전 히스토리가 DB로 옮겨졌습니다.** 노트(`.md`)의 히스토리 버전은 새 `history_contents` 테이블(서버가
+시작할 때 만들어집니다)의 행으로 저장되며, 더 이상 `data_dir/history/`의 `.bak` 파일이 아닙니다.
+8 MiB 이하의 노트만 버전을 남기고, 첨부 파일과 그보다 큰 노트는 히스토리가 없습니다. 이전 버전이
+파일로 남긴 기록은 계속 읽을 수 있습니다. 노트의 예전 버전을 DB로 옮기려면
+`uv run server --migrate-history-to-db`를 한 번 실행합니다. 이 명령은 `.bak` 파일을 지우지 않으므로,
+히스토리를 확인한 뒤 `data_dir/history/`를 직접 지웁니다. DB 백업은 이전처럼 하되, 이제 히스토리도
+DB에 들어 있습니다.
 
 앞으로의 스키마 변경은 버전이 붙은 Alembic 마이그레이션으로 할 계획입니다.
 
