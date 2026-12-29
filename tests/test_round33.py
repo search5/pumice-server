@@ -33,3 +33,15 @@ def test_purging_a_vault_leaves_one_named_in_another_case_alone(tmp_path):
     assert not note.exists()
     assert (other / "x.md").read_text() == "x"
     assert r.load_one("alice", "Vault1", "x.md")["is_deleted"] is False
+
+
+def test_a_path_that_is_not_text_is_refused_not_raised_on_every_database():
+    from pumice_server.vault_paths import unstorable_reason
+
+    class Repo:
+        max_path_bytes = 1600  # MariaDB's: the byte count needs the UTF-8 encoding
+
+    for repo in (Repo(), object()):
+        for path in ("a/\ud83d.md", "\udcff"):
+            assert "not valid text" in unstorable_reason(repo, path)
+    assert unstorable_reason(Repo(), "ok/한글.md") is None

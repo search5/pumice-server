@@ -1185,8 +1185,10 @@ class SyncServiceServicer:
                                device_name: str, user_name: str) -> bool:
         """PR6: the server already has this exact content live at some other path in this vault
         (a content-hash dedup hit -- see ws_sync_resource.py's push_req handling), so no bytes
-        were transferred. Hard-links (or copies, see _backup_file) the source file onto the new
-        path and records it exactly like a real upload would."""
+        were transferred. Copies the source file (a copy of its own, not a hard link: setting the new
+        file's mtime would change the source's too) to a temp file and puts it in place with one
+        os.replace, then records it exactly like a real upload would. False when the source can no
+        longer be used."""
         # The source's lock too, and it's re-checked under it: an upload or delete of the source
         # since the lookup would give the new path other content than its recorded hash. False:
         # not deduplicated -- the caller asks for the bytes instead.

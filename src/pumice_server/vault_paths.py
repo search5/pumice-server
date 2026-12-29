@@ -187,7 +187,13 @@ def unstorable_reason(repository, rel_path: str) -> Optional[str]:
     """Why the database can't hold rel_path as a key, or None: one rule for the scan, Delta,
     uploads, dedup, restores and the MCP tools. Space-padded comparison ('a.md' = 'a.md ') makes a
     path ending in a space share a key with the one without it; a path longer than the path
-    columns hold (UTF-8 bytes, or characters for a VARCHAR column) is refused, never truncated."""
+    columns hold (UTF-8 bytes, or characters for a VARCHAR column) is refused, never truncated. A
+    name that isn't text (an unpaired surrogate: half an emoji from a Windows file name, or a
+    non-UTF-8 name read from a disk) can't be stored by any database either."""
+    try:
+        rel_path.encode("utf-8")
+    except UnicodeEncodeError:
+        return "is not valid text (an unpaired surrogate)"
     if getattr(repository, "pads_trailing_spaces", False) is True and rel_path.endswith(" "):
         return "ends in a space, which this server's database can't tell apart"
     limit = getattr(repository, "max_path_bytes", None)

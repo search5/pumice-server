@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- A file name that isn't valid text (an unpaired surrogate, e.g. half an emoji in a
+  Windows file name) made `unstorable_reason` raise on MySQL/MariaDB, so the Delta
+  RPC failed every cycle and the vault's sync stayed stuck. Such a path is now
+  refused like any other path the database can't hold (listed in
+  `rejected_paths`, skipped by the scan).
+
 - A note deleted through a Delta (a device's tombstone) is now pushed live to the
   other devices connected to the vault, like an upload; they used to learn of it
   only at their next Delta or reconnect.
