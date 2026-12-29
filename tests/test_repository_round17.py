@@ -67,6 +67,8 @@ def test_cubrid_stores_a_sentinel_for_empty_strings_and_reads_it_back_as_empty(r
 
 
 def test_other_dialects_store_empty_strings_as_they_are(repo):
+    if repo._empty_sentinel is not None:
+        pytest.skip("CUBRID stores a sentinel for empty strings (see the CUBRID test above)")
     repo.save_one("alice", "v", "gone.md", TOMB)
     assert _raw(repo, repo._file_metadata, "content_hash") == [""]
 

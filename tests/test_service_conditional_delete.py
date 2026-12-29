@@ -1376,6 +1376,8 @@ def test_an_mcp_write_retries_inside_the_destination_when_the_rename_crosses_mou
 
 def test_without_a_folding_collation_both_spellings_are_files(tmp_path, repo):
     servicer, note, _ = setup_vault(tmp_path, repo)
+    if repo.pads_trailing_spaces:
+        pytest.skip("this database compares trailing spaces as padding (CUBRID), so 'name' and 'name ' are one file there; the padding case is covered by the tests that set pads_trailing_spaces")
     (note.parent / "note.md ").write_text("a different file")
     merged = servicer._scan_and_merge(str(note.parent), "alice", "vault1")
     assert "note.md" in merged and "note.md " in merged

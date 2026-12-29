@@ -8,6 +8,7 @@ can land between the check and the remove. One lock per vault, never one per pat
 
 import os
 import threading
+import time
 
 from pumice_server import path_locks
 from pumice_server.mcp_tools import delete_note, rename_note, write_note
@@ -121,6 +122,30 @@ def test_taking_the_vault_lock_while_holding_a_path_lock_is_refused_not_a_deadlo
     t.start()
     t.join(2)
     assert outcome == ["refused"]
+
+
+def test_a_thread_holding_a_path_just_waits_for_a_busy_path_that_is_about_to_free_up():
+    # No cycle: the holder of q waits for nothing, so asking for q while holding p is not refused.
+    b_holds_q = threading.Event()
+    outcome = []
+
+    def b():
+        with path_locks.path_lock("wait-probe", "v", "q.md"):
+            b_holds_q.set()
+            time.sleep(0.3)
+
+    def a():
+        b_holds_q.wait(2)
+        with path_locks.path_lock("wait-probe", "v", "p.md"):
+            with path_locks.path_lock("wait-probe", "v", "q.md"):
+                outcome.append("taken")
+
+    threads = [threading.Thread(target=b, daemon=True), threading.Thread(target=a, daemon=True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(3)
+    assert outcome == ["taken"]
 
 
 def test_mcp_write_note_takes_the_paths_lock():

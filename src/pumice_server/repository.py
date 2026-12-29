@@ -9,7 +9,7 @@ from typing import Callable, Dict, Any, Optional
 from sqlalchemy import (
     create_engine, MetaData, Table, Column, Index, inspect,
     BigInteger, Integer, String, Boolean, Text,
-    select, insert, update, delete, func, true, false, text, event,
+    select, insert, update, delete, func, true, false, text, event, or_,
 )
 from sqlalchemy.dialects import postgresql as pg_types
 from sqlalchemy.ext.compiler import compiles
@@ -286,7 +286,10 @@ class MetadataRepository(ABC):
     @abstractmethod
     def add_published_file(self, owner_username: str, vault_id: str, path: str, content_hash: str,
                             permalink: Optional[str] = None, updated_at_ms: Optional[int] = None,
-                            description: Optional[str] = None, image: Optional[str] = None) -> None:
+                            description: Optional[str] = None, image: Optional[str] = None,
+                            aliases: Optional[list] = None) -> None:
+        """`aliases`, when given (even empty), replaces the file's alias list in the SAME
+        transaction as the row, so a failure leaves neither half written."""
         pass
 
     @abstractmethod
@@ -299,6 +302,19 @@ class MetadataRepository(ABC):
 
     @abstractmethod
     def get_published_files(self, owner_username: str, vault_id: str) -> list:
+        pass
+
+    @abstractmethod
+    def get_published_file(self, owner_username: str, vault_id: str, path: str) -> Optional[dict]:
+        """One file's row (hash, permalink, description, image, updated_at_ms) with its `aliases`
+        (as stored, lowercased), or None."""
+        pass
+
+    @abstractmethod
+    def get_published_paths_with_odd_spelling(self, owner_username: str, vault_id: str) -> list:
+        """The stored paths of a vault's published files that are not in canonical form (a "." or
+        ".." segment, "//", a leading or trailing "/"): older uploads stored the client's own
+        spelling. Narrowed in the database, so a big vault isn't read whole."""
         pass
 
     @abstractmethod
@@ -397,10 +413,6 @@ class MetadataRepository(ABC):
     @abstractmethod
     def get_total_size_bytes(self, owner_username: str) -> int:
         pass
-
-    def all_vault_keys(self) -> list:
-        """Every (owner, vault id) with rows (none known by default)."""
-        return []
 
     @abstractmethod
     def purge_vault(self, owner_username: str, vault_id: str) -> list:
@@ -1416,7 +1428,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     def add_published_file(self, owner_username: str, vault_id: str, path: str, content_hash: str,
                             permalink: Optional[str] = None, updated_at_ms: Optional[int] = None,
-                            description: Optional[str] = None, image: Optional[str] = None) -> None:
+                            description: Optional[str] = None, image: Optional[str] = None,
+                            aliases: Optional[list] = None) -> None:
         with self._write() as conn:
             self._upsert(conn, self._published_files, {
                 "owner_username": owner_username,
@@ -1428,6 +1441,8 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 "description": description,
                 "image": image,
             }, ["owner_username", "vault_id", "path"])
+            if aliases is not None:
+                self._replace_published_file_aliases(conn, owner_username, vault_id, path, aliases)
 
     def remove_published_file(self, owner_username: str, vault_id: str, path: str) -> None:
         with self._write() as conn:
@@ -1453,6 +1468,28 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 for r in rows
             ]
 
+    def get_published_file(self, owner_username: str, vault_id: str, path: str) -> Optional[dict]:
+        c, a = self._published_files.c, self._published_file_aliases.c
+        with self.engine.connect() as conn:
+            row = conn.execute(select(self._published_files).where(
+                c.owner_username == owner_username, c.vault_id == vault_id, c.path == path)).fetchone()
+            if row is None:
+                return None
+            aliases = conn.execute(select(a.alias_path).where(
+                a.owner_username == owner_username, a.vault_id == vault_id, a.path == path)).fetchall()
+        return {"hash": row.content_hash, "permalink": row.permalink, "description": row.description,
+                "image": row.image, "updated_at_ms": row.updated_at_ms, "aliases": [r.alias_path for r in aliases]}
+
+    def get_published_paths_with_odd_spelling(self, owner_username: str, vault_id: str) -> list:
+        c = self._published_files.c
+        odd = or_(c.path.like("%./%"), c.path.like("%//%"), c.path.like("%/."), c.path.like("%/.."),
+                  c.path.like("/%"), c.path.like("%/"), c.path == ".", c.path == "..")
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(c.path).where(c.owner_username == owner_username, c.vault_id == vault_id, odd)
+            ).fetchall()
+        return [r.path for r in rows]
+
     def get_published_file_by_permalink(self, owner_username: str, vault_id: str, permalink: str) -> Optional[dict]:
         with self.engine.connect() as conn:
             row = conn.execute(
@@ -1475,22 +1512,25 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
         # list shrank) must stop redirecting -- same reasoning as add_published_file's
         # permalink=None clearing a previously-set permalink.
         with self._write() as conn:
-            conn.execute(
-                delete(self._published_file_aliases).where(
-                    self._published_file_aliases.c.owner_username == owner_username,
-                    self._published_file_aliases.c.vault_id == vault_id,
-                    self._published_file_aliases.c.path == path,
-                )
+            self._replace_published_file_aliases(conn, owner_username, vault_id, path, aliases)
+
+    def _replace_published_file_aliases(self, conn, owner_username: str, vault_id: str, path: str, aliases: list) -> None:
+        conn.execute(
+            delete(self._published_file_aliases).where(
+                self._published_file_aliases.c.owner_username == owner_username,
+                self._published_file_aliases.c.vault_id == vault_id,
+                self._published_file_aliases.c.path == path,
             )
-            for alias in aliases:
-                self._upsert(conn, self._published_file_aliases, {
-                    "owner_username": owner_username,
-                    "vault_id": vault_id,
-                    # Stored lowercased: real Obsidian's own aliases lookup is case-insensitive
-                    # (confirmed via obsidian.asar -- see 22_aliases_리다이렉트_및_파비콘_자동감지.md).
-                    "alias_path": alias.lower(),
-                    "path": path,
-                }, ["owner_username", "vault_id", "alias_path"])
+        )
+        for alias in aliases:
+            self._upsert(conn, self._published_file_aliases, {
+                "owner_username": owner_username,
+                "vault_id": vault_id,
+                # Stored lowercased: real Obsidian's own aliases lookup is case-insensitive
+                # (confirmed via obsidian.asar -- see 22_aliases_리다이렉트_및_파비콘_자동감지.md).
+                "alias_path": alias.lower(),
+                "path": path,
+            }, ["owner_username", "vault_id", "alias_path"])
 
     def get_published_file_by_alias(self, owner_username: str, vault_id: str, alias_path: str) -> Optional[str]:
         with self.engine.connect() as conn:
@@ -1745,14 +1785,6 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
                 )
             ).scalar()
             return int(total) if total is not None else 0
-
-    def all_vault_keys(self) -> list:
-        """Every (owner, vault id) with rows in file_metadata."""
-        with self.engine.connect() as conn:
-            rows = conn.execute(
-                select(self._file_metadata.c.owner_username, self._file_metadata.c.vault_id).distinct()
-            ).fetchall()
-        return [(self._dec(r[0]), self._dec(r[1])) for r in rows]
 
     def purge_vault(self, owner_username: str, vault_id: str) -> list:
         """Deletes every file_metadata/file_history row for (owner, vault) and returns the

@@ -146,7 +146,8 @@ def test_a_path_ending_in_a_space_is_refused_where_the_database_pads(tmp_path, r
 
 def test_a_path_ending_in_a_space_is_fine_where_the_database_doesnt_pad(tmp_path, repo):
     s, vault = _servicer(tmp_path, repo)
-    assert repo.pads_trailing_spaces is False  # SQLite
+    if repo.pads_trailing_spaces:
+        pytest.skip("this database compares trailing spaces as padding (CUBRID), so 'name' and 'name ' are one file there; the padding case is covered by the tests that set pads_trailing_spaces")
     data = b"x"
     ok, _ = s.finalize_pushed_file("alice", "vault1", "a.md ", data, 1, 1, hashlib.sha256(data).hexdigest(), "d", "u")
     assert ok is True

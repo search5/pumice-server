@@ -119,6 +119,8 @@ def test_init_db_migrates_a_pre_vault_scoped_plugin_enablement_table():
     # recreated with the old shape afterwards, then init_db() is called again explicitly, exactly
     # as a real restart against a real pre-existing old-schema database would.
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    if r.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("MySQL/MariaDB refuse a legacy table with VARCHAR keys at startup (SchemaUpgradeRequired) instead of converting it in place; the migration's MySQL byte handling is covered in test_round22")
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE plugin_enablement")
         conn.exec_driver_sql(

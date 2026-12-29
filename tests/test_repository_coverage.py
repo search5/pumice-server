@@ -22,7 +22,7 @@ to force the rare failure branches that require an actual DB-level failure to re
 import pytest
 from sqlalchemy import inspect as sa_inspect
 
-from pumice_server.repository import CustomDomainAlreadyClaimedError, SqlAlchemyMetadataRepository
+from pumice_server.repository import CustomDomainAlreadyClaimedError, SchemaUpgradeRequired, SqlAlchemyMetadataRepository
 
 
 def _text_row(row):
@@ -62,24 +62,46 @@ def test_non_sqlite_dialect_uses_pooled_engine_config_and_fails_to_connect():
 
 def _autoincrement_pk(r) -> str:
     # The legacy-schema fixtures below are raw SQL: an auto-incrementing key in each dialect's own
-    # spelling, so the migration is checked on PostgreSQL too (FALSE, not 0, for booleans likewise).
-    return "SERIAL PRIMARY KEY" if r.engine.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    # spelling, so the migration is checked on PostgreSQL and CUBRID too (FALSE, not 0, for
+    # booleans on PostgreSQL likewise).
+    name = r.engine.dialect.name
+    if name == "postgresql":
+        return "SERIAL PRIMARY KEY"
+    if name == "cubrid":
+        return "INTEGER AUTO_INCREMENT PRIMARY KEY"
+    return "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+
+def _bool_type(r) -> str:
+    # CUBRID has no BOOLEAN column type in DDL; SQLAlchemy stores its Boolean as SMALLINT there.
+    return "SMALLINT" if r.engine.dialect.name == "cubrid" else "BOOLEAN"
+
+
+def _false(r) -> str:
+    return "0" if r.engine.dialect.name == "cubrid" else "FALSE"
+
+
+def _skip_legacy_varchar_keys_on_mysql(r) -> None:
+    # Startup refuses a database whose key columns aren't the exact (VARBINARY) ones: it never
+    # converts one in place (SchemaUpgradeRequired), so a hand-built legacy table with VARCHAR
+    # keys can't be migrated there. The MySQL byte handling is covered in test_round22.
+    if r.engine.dialect.name in ("mysql", "mariadb"):
+        pytest.skip("MySQL/MariaDB refuse a legacy table with VARCHAR keys at startup (SchemaUpgradeRequired) instead of converting it in place; the migration's MySQL byte handling is covered in test_round22")
 
 
 def test_init_db_migrates_legacy_tables_using_the_vault_owner_table():
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
-    if r.engine.dialect.name in ("mysql", "mariadb"):
-        pytest.skip("a legacy schema with VARCHAR keys can't be created on MySQL/MariaDB (key over 3072 bytes in utf8mb4); the migration's MySQL byte handling is covered in test_round22")
+    _skip_legacy_varchar_keys_on_mysql(r)
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE file_metadata")
         conn.exec_driver_sql(
             "CREATE TABLE file_metadata ("
             "vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) NOT NULL, "
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, "
-            "content_hash VARCHAR(64) NOT NULL, is_deleted BOOLEAN NOT NULL, "
+            f"content_hash VARCHAR(64) NOT NULL, is_deleted {_bool_type(r)} NOT NULL, "
             "PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1000, 100, 'hash-a', FALSE)")
+        conn.exec_driver_sql(f"INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1000, 100, 'hash-a', {_false(r)})")
 
         conn.exec_driver_sql("DROP TABLE published_files")
         conn.exec_driver_sql(
@@ -137,16 +159,17 @@ def test_init_db_migrates_file_metadata_to_blank_owner_when_no_vault_owner_table
     # file_metadata/published_files still must be migrated (their primary key genuinely changed
     # shape) even though there's no way to know who owned each vault_id; they get "" instead.
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    _skip_legacy_varchar_keys_on_mysql(r)
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE file_metadata")
         conn.exec_driver_sql(
             "CREATE TABLE file_metadata ("
             "vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) NOT NULL, "
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, "
-            "content_hash VARCHAR(64) NOT NULL, is_deleted BOOLEAN NOT NULL, "
+            f"content_hash VARCHAR(64) NOT NULL, is_deleted {_bool_type(r)} NOT NULL, "
             "PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-2', 'b.md', 2000, 50, 'hash-b', FALSE)")
+        conn.exec_driver_sql(f"INSERT INTO file_metadata VALUES ('vault-2', 'b.md', 2000, 50, 'hash-b', {_false(r)})")
 
     r.init_db()
 
@@ -160,6 +183,7 @@ def test_init_db_migration_tolerates_a_malformed_vault_owner_table():
     # (vault_id, owner_username) columns -- the inner try/except around the SELECT must catch
     # this and fall back to an empty mapping rather than blowing up the whole migration.
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
+    _skip_legacy_varchar_keys_on_mysql(r)
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE published_files")
         conn.exec_driver_sql(
@@ -199,8 +223,7 @@ def test_init_db_is_a_no_op_for_an_already_owner_scoped_database(repo):
 
 def test_file_history_backfill_failure_is_caught_and_leaves_owner_username_unbackfilled(monkeypatch):
     r = SqlAlchemyMetadataRepository("sqlite:///:memory:")
-    if r.engine.dialect.name in ("mysql", "mariadb"):
-        pytest.skip("a legacy schema with VARCHAR keys can't be created on MySQL/MariaDB (key over 3072 bytes in utf8mb4); the migration's MySQL byte handling is covered in test_round22")
+    _skip_legacy_varchar_keys_on_mysql(r)
     with r.engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE file_history")
         conn.exec_driver_sql(
@@ -252,10 +275,10 @@ def test_file_metadata_recreate_failure_is_recovered_by_restoring_the_pre_migrat
             "CREATE TABLE file_metadata ("
             "vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) NOT NULL, "
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, "
-            "content_hash VARCHAR(64) NOT NULL, is_deleted BOOLEAN NOT NULL, "
+            f"content_hash VARCHAR(64) NOT NULL, is_deleted {_bool_type(r)} NOT NULL, "
             "PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', FALSE)")
+        conn.exec_driver_sql(f"INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', {_false(r)})")
 
     from sqlalchemy import insert as real_insert
 
@@ -283,6 +306,11 @@ def test_file_metadata_recreate_failure_is_recovered_by_restoring_the_pre_migrat
 
     # The migration retries on the next (non-monkeypatched) startup and now succeeds.
     monkeypatch.undo()
+    if r.engine.dialect.name in ("mysql", "mariadb"):
+        # There the restored hand-made VARCHAR-key table is refused at startup, never converted.
+        with pytest.raises(SchemaUpgradeRequired):
+            r.init_db()
+        return
     r.init_db()
     assert [c["name"] for c in sa_inspect(r.engine).get_columns("file_metadata")][0] == "owner_username"
 
@@ -323,6 +351,10 @@ def test_plugin_enablement_recreate_failure_is_recovered_by_restoring_the_pre_mi
 
     # The migration retries on the next (non-monkeypatched) startup and now succeeds.
     monkeypatch.undo()
+    if r.engine.dialect.name in ("mysql", "mariadb"):
+        with pytest.raises(SchemaUpgradeRequired):
+            r.init_db()
+        return
     r.init_db()
     assert "vault_id" in [c["name"] for c in sa_inspect(r.engine).get_columns("plugin_enablement")]
 
@@ -344,9 +376,9 @@ def test_restore_table_backup_drops_a_partial_new_table_before_restoring_the_bac
         conn.exec_driver_sql(
             "CREATE TABLE file_metadata (vault_id VARCHAR(255) NOT NULL, path VARCHAR(500) NOT NULL, "
             "modified_at_ms BIGINT NOT NULL, size_bytes BIGINT NOT NULL, content_hash VARCHAR(64) NOT NULL, "
-            "is_deleted BOOLEAN NOT NULL, PRIMARY KEY (vault_id, path))"
+            f"is_deleted {_bool_type(r)} NOT NULL, PRIMARY KEY (vault_id, path))"
         )
-        conn.exec_driver_sql("INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', FALSE)")
+        conn.exec_driver_sql(f"INSERT INTO file_metadata VALUES ('vault-1', 'a.md', 1, 10, 'h', {_false(r)})")
         conn.exec_driver_sql("ALTER TABLE file_metadata RENAME TO file_metadata__migration_backup")
         # The "partial new table" -- empty, new (owner_username-first) schema, standing in for a
         # migration that created the replacement but never got to populate/finish it.

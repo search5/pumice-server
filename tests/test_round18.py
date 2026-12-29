@@ -40,6 +40,8 @@ def _servicer(tmp_path, repo):
 
 def test_two_spellings_are_two_files(tmp_path, repo):
     s, vault = _servicer(tmp_path, repo)
+    if repo.pads_trailing_spaces:
+        pytest.skip("this database compares trailing spaces as padding (CUBRID), so 'name' and 'name ' are one file there; the padding case is covered by the tests that set pads_trailing_spaces")
     (vault / "a.md").write_text("one")
     (vault / "a.md ").write_text("two")
     merged = s._scan_and_merge(str(vault), "alice", "vault1")

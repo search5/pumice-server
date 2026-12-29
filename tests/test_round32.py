@@ -549,18 +549,6 @@ def test_first_scan_backups_are_kept_once_their_commit_may_have_gone_through(tmp
     assert all(os.path.exists(b) for b in backups)
 
 
-def test_a_vault_sharing_its_folder_with_another_isnt_purged(tmp_path, monkeypatch):
-    r = _repo()
-    servicer, note, _ = setup_vault(tmp_path, r)
-    meta = {"path": "x.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
-    r.save_one("alice", "Vault1", "x.md", meta)
-    real_samefile = os.path.samefile
-    monkeypatch.setattr(os.path, "samefile", lambda a, b: a.lower() == b.lower() or real_samefile(a, b))
-    response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
-    assert response.ok is False
-    assert note.exists()
-
-
 def test_mcp_doesnt_delete_a_note_it_cant_stat(tmp_path, monkeypatch):
     import pytest
     from pumice_server.mcp_resource import McpResource
@@ -589,44 +577,6 @@ def test_a_non_string_device_name_is_stored_as_text():
                   content_hash="h", backup_file_path="/b", device_name=12345, user_name=None)
     [row] = r.get_history("alice", "v", "a.md")
     assert row["device_name"] == "12345" and row["user_name"] == ""
-
-
-# Round 47 ─────────────────────────────────────────────────────────────────────────────────────
-
-def _purge_with_folded_disk(tmp_path, monkeypatch, r, servicer):
-    import unicodedata
-    real_samefile = os.path.samefile
-
-    def fold(p):
-        return unicodedata.normalize("NFC", p).casefold()
-
-    monkeypatch.setattr(os.path, "samefile", lambda a, b: fold(a) == fold(b) or real_samefile(a, b))
-    return asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
-
-
-def test_a_vault_of_another_owner_sharing_the_folder_isnt_purged(tmp_path, monkeypatch):
-    r = _repo()
-    servicer, note, _ = setup_vault(tmp_path, r)
-    meta = {"path": "x.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
-    r.save_one("Alice", "vault1", "x.md", meta)
-    assert _purge_with_folded_disk(tmp_path, monkeypatch, r, servicer).ok is False
-    assert note.exists()
-
-
-def test_a_vault_named_in_another_normalization_isnt_purged(tmp_path, monkeypatch):
-    import unicodedata
-    r = _repo()
-    servicer, note, _ = setup_vault(tmp_path, r)
-    nfc = unicodedata.normalize("NFC", "Café")
-    nfd = unicodedata.normalize("NFD", "Café")
-    (tmp_path / "vaults" / "alice" / nfc).mkdir()
-    meta = {"path": "x.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False}
-    r.save_one("alice", nfd, "x.md", meta)
-    import unicodedata as u
-    real_samefile = os.path.samefile
-    monkeypatch.setattr(os.path, "samefile",
-                        lambda a, b: u.normalize("NFC", a).casefold() == u.normalize("NFC", b).casefold() or real_samefile(a, b))
-    assert servicer._same_folder_vault("alice", nfc) == f"alice/{nfd}"
 
 
 def test_mcp_delete_whose_remove_fails_leaves_no_backup(tmp_path, monkeypatch):

@@ -6,6 +6,147 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Publish upload, remove, download, raw and page requests checked that a path
+  stayed inside the vault's published folder with a plain prefix comparison, so
+  `../vault10/...` from vault `vault1` reached a sibling vault whose folder name
+  starts with the same text (read, overwrite or delete). The comparison now uses
+  whole path segments.
+- A publish request naming the vault's own folder (`.`, `a/..`), a sub-folder,
+  or a path through an existing file (`a.md/b.md`) no longer ends in a 500 (or,
+  for `.`, a regular file named like the vault that broke every later
+  publish). Upload answers 400; download and page requests answer 403 for the
+  vault's own folder and 404 for a sub-folder. A removal whose path can't name
+  a file (outside the vault, the vault's own folder, a sub-folder) touches no
+  file and only clears the rows, aliases and cache entry stored under that
+  exact path (for a sub-folder, also under the folder's canonical spelling: `sub/`
+  clears a stale `sub` row), so stale ones left by older uploads can be removed.
+- Publish errors no longer echo the operating system's error text (it included
+  the server's data directory) or the requested path: a page that can't be
+  read, an unknown page, and a failed listing, site lookup, upload, remove or
+  download answer a fixed message.
+- An upload or removal stores and clears one spelling per file: `./b.md`,
+  `a/../b.md` and `b.md` are the same file, and used to leave a row, aliases
+  and a cache entry per spelling behind.
+- A removal and every upload also clear the other spellings an older upload
+  stored for the same file (`./b.md`, `a/../b.md`, with their old permalink and
+  aliases), found with a query that returns only such rows rather than by
+  reading every row of the vault (a vault found to have none is remembered
+  for a minute, and asked again only after that or while such rows are left; an
+  upload removes them only once its own row is stored).
+  A removal whose path can't name a file no longer triggers a site rebuild or a
+  "removed" log line. Requested paths are logged quoted everywhere in the
+  publish endpoints, so a path with a line break can't forge log lines.
+- A stale row naming a path outside the vault no longer makes the file list
+  report the size and times of a file in another vault (it reports none). The
+  list shows one entry per file under its canonical spelling, so rows an older
+  upload stored as `./b.md` next to `b.md` don't look like a second file (whose
+  removal would remove the real one).
+- An upload whose path, alias (lowercased, as stored), hash, permalink, description
+  (over 65,535 bytes) or image
+  the database can't store (too long, a NUL, a lone surrogate, or on CUBRID a
+  trailing space) answers 400 before the file is
+  written, as every other writer does; it used to write the file, fail the
+  insert with a 500 and leave a file that was still served. A removal of a
+  path ending in a space on CUBRID answers 400 too (it would have cleared the
+  row of the path without the space). A refused upload no longer moves a stray
+  file aside.
+- An upload's own body (a published `.json` or `.canvas` file with an `owner`
+  or `id` key) was read as routing information when the request had no `obs-id`
+  or `obs-owner` header: it could aim the upload at another owner and answer
+  403. An upload takes both only from the headers, parameters and URL. If the
+  final step of an upload (putting the file in place) fails, the row and its
+  aliases go back to what they were (an alias taken over from another file
+  returns to it). The staged file and its folder are synced to disk before the
+  row is relied on, so a power loss can't leave a row for an empty file.
+- A request without a vault id (no `obs-id`, parameter or body id) made the
+  vault-scoped endpoints work on the owner's own folders: the publish file
+  endpoints on the whole `published/<owner>` folder (an upload with
+  `other-vault/x.md` wrote into another vault of the owner under no vault's row,
+  a remove deleted such a file), the options, slug and password endpoints on
+  `publish_meta/<owner>` itself. They now answer 403. (The publish file views
+  also answer 400 if they are ever called without one.)
+- An upload is written to a temporary file (`publish_uploads/.upload-*` in the
+  data directory, outside every served folder; ones a killed process left are
+  swept after a day), the row and its aliases are stored in one transaction,
+  and only then is the file renamed into place. A disk that fills up midway, or
+  a failed insert, leaves the published tree as it was: no truncated new file
+  (which the page route served), no half-overwritten or unrecorded published
+  one, no new empty folders. Uploads of one path run one at a time (in their
+  own lock namespace, so they don't wait for the sync service or a purge).
+  `metadata_cache.json` and the other publish metadata files are written
+  atomically, and the cache's read-modify-write is serialized per vault, so
+  uploads of different paths at once no longer drop each other's entries. A
+  cache that can't be parsed is kept as `metadata_cache.json.corrupt-<ms>` (never
+  cleaned up: delete it by hand once checked; likewise a `.<hex>.tmp` that a
+  kill during a save left in the folder, and, where `published/` is a mount of
+  its own, a `.upload-<hex>` in the vault's folder, which is never listed,
+  served or downloaded, and a file of that name can't be uploaded) instead of being replaced by a
+  one-entry cache; a cache that can't be updated is logged and no longer fails
+  an upload that is already published (it is refreshed inside the path lock,
+  and never brings back the entry of a file a concurrent removal just deleted),
+  nor is a removal that already deleted
+  the file. The old spellings of a file are cleared after the file is in place,
+  and a failure there is logged only. Removing a file
+  that a concurrent removal already deleted still clears its rows (it answered
+  500 and left them).
+- A vault id or owner that wasn't a plain folder name reached other owners'
+  folders. On the authenticated publish endpoints the id came from the
+  `obs-id` header, a parameter or the body (an id like `../bob/v` listed,
+  uploaded to, removed from or downloaded from another owner's vault); on the
+  public page route the owner and vault came from the URL (`..` as either let
+  anyone read any file under the data directory, and skipped the site
+  password). Such ids (and, on CUBRID, ones ending in a space) are now refused
+  before any lookup: 403 on the authenticated endpoints, 404 on the public page.
+- The slug lookup (`publish_slugs`) took each vault id from the request body
+  as a path: an id like `../bob/v` read another owner's `site.json`, and every
+  id, however unknown, created a folder under `publish_meta`. It now accepts
+  at most 1000 ids (400 for more, or for a non-list) and creates nothing; an id
+  that isn't a plain folder name is answered as itself without a lookup, and the
+  other ids are still served. A publish metadata file holding the wrong JSON type
+  (`[]` for `site.json`) reads as empty instead of crashing its readers, except
+  `passwords.json`: an unreadable or wrong-typed one makes the sites it protects
+  (and the password list) answer 500 instead of serving them unprotected. The
+  views that change `passwords.json`, `shares.json`, `site.json` or
+  `options.json` keep a damaged file aside as `<name>.corrupt-<ms>` and start
+  from an empty one, so the owner can set the passwords again through the API (a password
+  deletion on a damaged file answers 500, as the list does, so it can't leave a
+  protected site with no password).
+- A path that isn't text, contains a NUL or a lone surrogate or a name too long
+  for the disk, or a body that isn't a JSON object, answers 400 on upload,
+  remove and download instead of a 500 (the public site lookup reads such a
+  body as empty and uses its `slug` parameter, answering 400 only without
+  one); a page
+  request with such a path answers 404. A refused upload leaves no empty
+  folders behind.
+- If an older version's upload of `.` left a regular file where the vault's
+  published folder belongs, the next upload moves it aside (to
+  `<vault>.not-a-folder-<ms>-<id>`) and publishes normally, also when several
+  uploads arrive at once; it used to fail every upload of the vault. The moved
+  file is kept, never cleaned up: remove it by hand once checked.
+
+### Changed
+
+- What is published is what has a row. The public page (note, permalink, alias,
+  `_raw/`, `_cache.json`, `_search`), the file listing and the download serve a
+  file only when the vault has a row for it; a file on the disk without one
+  (what an older failed upload could leave) is no longer served, listed or
+  searchable, and a row whose file is gone is listed no more than before. A file
+  published by an older upload under another spelling of its path (`./b.md`) is
+  still served. Re-upload a note that was only ever on the disk.
+- Every publish endpoint takes its paths from one module
+  (`pumice_server/publish_paths.py`): the vault's folder from an owner and a
+  vault id that are plain folder names, the file from a path that is text,
+  within the disk's limits, not a staged upload name and inside the folder
+  (also after resolving symbolic links). A test reads `web.py` and fails when a
+  publish view joins a path under the published folder on its own again. A
+  removal and an upload of one path take the same lock.
+
+- Purging a vault no longer looks for another vault sharing its folder. The
+  server is meant for Linux disks, which keep names that differ in case or
+  Unicode normalization apart, so no two vaults share a folder.
+
 ## [0.2.11] - 2026-11-06
 
 ### Changed

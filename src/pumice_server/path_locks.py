@@ -9,7 +9,10 @@ vault can't starve it).
 
 Both are reentrant for the holding thread, and a vault-lock holder may take path locks. Taking
 the vault lock while holding a path lock is refused (RuntimeError) -- that upgrade would
-deadlock against another thread doing the same. Several paths are taken in one fixed order.
+deadlock against another thread doing the same. Several paths are taken in one fixed order --
+which is also why a caller takes every path it needs in ONE call: a thread that holds a path lock
+and then waits for another would deadlock against one doing the opposite. None does
+(tests/test_path_locks_callers.py reads the source for it).
 Lock keys follow the service's path rules: a backslash is an ordinary filename character (as in
 safe_rel_path), "." / ".." / repeated slashes are normalized, and keys are compared
 case-insensitively -- deliberately: on a case-insensitive disk "A.md" and "a.md" are one file, so

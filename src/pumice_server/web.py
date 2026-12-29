@@ -1,8 +1,11 @@
+import errno
+import threading
 import time
 import json
 import logging
 import re
 import os
+from stat import S_ISLNK, S_ISREG
 import weakref
 import shutil
 import uuid
@@ -16,12 +19,15 @@ from pyramid.response import Response
 from pyramid.view import view_config
 
 from .repository import NAME_COLUMN_WIDTH, CustomDomainAlreadyClaimedError
-from .vault_paths import is_plain_owner_name
+from .vault_paths import is_plain_owner_name, is_plain_vault_id, unstorable_reason
 from .plugin_registry import discover_plugins
 from .plugin_loader import load_plugin_autofill_paths, load_plugin_config_fields, run_enabled_plugins, suggest_plugin_autofill
 from .plugin_config_crypto import PluginConfigEncryptionError, decrypt_json, encrypt_json
 from .plugin_resolve_disk_cache import make_disk_cache
 from .metadata_cache import extract_metadata_cache_entry
+from . import path_locks
+from . import publish_paths
+from .publish_paths import InvalidPublishPath
 from .plugin_autofill import read_vault_files, sanitize_autofill_suggestions
 from . import oauth_server
 
@@ -50,6 +56,198 @@ _FALLBACK_LOCALE = "en"
 _I18N_PARAM_RE = re.compile(r"\{\{\s*([\w-]+)\s*\}\}")
 
 _TRANSLATIONS_CACHE: dict = {}
+
+# Vault ids one slug lookup may ask for (a user has a handful of vaults).
+MAX_SLUG_LOOKUP_IDS = 1000
+
+# Moving a stray regular file off a vault's published folder is a check followed by a move: serialized,
+# so a concurrent upload can't move the folder the first one has just created in its place.
+_STRAY_FOLDER_LOCK = threading.Lock()
+
+
+# The path rules live in publish_paths.py; these names are what the rest of this module calls.
+_canonical_publish_path = publish_paths.canonical
+
+
+def _plain_folder_ids(request, owner, vault_id) -> bool:
+    return publish_paths.plain_ids(getattr(request, "repository", None), owner, vault_id)
+
+
+# Vaults found to hold no odd-spelling row, per repository: new uploads store only the canonical
+# spelling, so such a vault never gets one again and later removals can skip the query.
+_ODD_SPELLING_FREE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# ... for this long: an older worker (a rolling upgrade) or a restored backup can bring one back.
+_ODD_SPELLING_FREE_SECONDS = 60.0
+_ODD_SPELLING_FREE_MAX = 10000
+_ODD_SPELLING_FREE_LOCK = threading.Lock()
+
+
+def _other_publish_spellings(request, base: str, owner: str, vault_id: str, canonical: str) -> list:
+    """Other spellings of the same file that an older upload stored ("./b.md", "a/../b.md")."""
+    try:
+        free = _ODD_SPELLING_FREE.setdefault(request.repository, {})
+    except TypeError:  # a repository that can't be weakly referenced: no caching
+        free = {}
+    if time.monotonic() - free.get((owner, vault_id), -_ODD_SPELLING_FREE_SECONDS) < _ODD_SPELLING_FREE_SECONDS:
+        return []
+    odd = request.repository.get_published_paths_with_odd_spelling(owner, vault_id)
+    if all(_canonical_publish_path(base, p) in (None, p) for p in odd):
+        # None is really odd (the LIKE patterns also match plain names such as "Dr./x.md"; a row
+        # naming a path outside the vault can never be another spelling of a file in it): never again
+        now = time.monotonic()
+        with _ODD_SPELLING_FREE_LOCK:  # request threads share the memo
+            if (owner, vault_id) not in free and len(free) >= _ODD_SPELLING_FREE_MAX:
+                # anyone can ask about any id: forget what has expired, then the older half if that wasn't enough
+                for key in [k for k, at in list(free.items()) if now - at >= _ODD_SPELLING_FREE_SECONDS]:
+                    free.pop(key, None)
+                if len(free) >= _ODD_SPELLING_FREE_MAX:  # still full: the older half goes, the recent entries stay
+                    for key in sorted(free, key=free.get)[: _ODD_SPELLING_FREE_MAX // 2]:
+                        free.pop(key, None)
+            free[(owner, vault_id)] = now
+    return [p for p in odd if p != canonical and _canonical_publish_path(base, p) == canonical]
+
+
+def _publish_upload_fields_error(repository, path: str, content_hash: str, permalink, description, image, aliases: list) -> Optional[str]:
+    """Why the database can't hold these upload fields (it would fail the insert after the file was
+    written): the path and aliases by the rule every writer uses (vault_paths.unstorable_reason),
+    the hash, permalink and image by their column lengths, and no field with a NUL (PostgreSQL
+    rejects it). An alias is stored lowercased, which can be longer than what was sent."""
+    reason = unstorable_reason(repository, path)
+    if reason:
+        return f"Path {reason}"
+    if len(content_hash) > 64 or "\x00" in content_hash:
+        return "Invalid hash"
+    for alias in aliases:
+        try:
+            alias.encode("utf-8")  # a lone surrogate (JSON "\\ud800") can't be stored
+        except UnicodeEncodeError:
+            return "An alias is not valid text"
+        reason = unstorable_reason(repository, alias.lower())
+        if reason or "\x00" in alias:
+            return "An alias " + (reason or "contains a NUL")
+    for name, value, limit in (("permalink", permalink, 500), ("description", description, None), ("image", image, 1000)):
+        if value is not None and ("\x00" in value or (limit is not None and len(value) > limit)):
+            return f"Invalid {name}"
+    if description is not None and len(description.encode("utf-8", "replace")) > 65535:
+        return "Invalid description"  # a TEXT column (65,535 bytes on MariaDB)
+    return None
+
+
+def _stage_published_file(dest: str, data: bytes, temp_dir: str) -> tuple:
+    """Writes `data` to a temporary file outside every served folder, and creates the folders of
+    `dest`. Returns (temp file, folders created, deepest first). Nothing is published yet: the file
+    is only put into place (_place_published_file) once its row is stored, so a failure at any step
+    leaves the published tree as it was (no truncated file, no half-overwritten one)."""
+    os.makedirs(temp_dir, exist_ok=True)
+    _sweep_stale_uploads(temp_dir)
+    temp = os.path.join(temp_dir, f"{publish_paths.STAGING_PREFIX}{uuid.uuid4().hex}")
+    made = []
+    try:
+        with open(temp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())  # the row is stored before the rename: the bytes must be on disk first
+        folder = os.path.dirname(dest)
+        while not os.path.exists(folder):  # the folders this call creates, deepest first
+            made.append(folder)
+            folder = os.path.dirname(folder)
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+        except OSError:
+            _remove_folders(made)
+            raise
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+    return temp, made
+
+
+def _place_published_file(temp: str, dest: str) -> None:
+    """Moves the staged file into place. A folder that a concurrent refused upload just removed again
+    (it rolls back the folders it created) is created once more."""
+    try:
+        _rename_published_file(temp, dest)
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        _rename_published_file(temp, dest)
+    try:  # the rename itself survives a power loss
+        fd = os.open(os.path.dirname(dest), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _rename_published_file(temp: str, dest: str) -> None:
+    try:
+        os.replace(temp, dest)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        # published/ is a mount of its own: copy next to the target (the rename within one
+        # filesystem is what makes the placing atomic), then rename.
+        # (a leftover from a kill in between stays in the served tree, but is never listed or served: ".upload-*")
+        beside = os.path.join(os.path.dirname(dest), f"{publish_paths.STAGING_PREFIX}{uuid.uuid4().hex}")
+        try:
+            shutil.copyfile(temp, beside)
+            with open(beside, "rb") as copied:
+                os.fsync(copied.fileno())  # the row is stored: the bytes must be on disk before the rename
+            os.replace(beside, dest)
+        except BaseException:
+            try:
+                os.remove(beside)
+            except OSError:
+                pass
+            raise
+        try:
+            os.remove(temp)  # the file is in place; if this fails the age sweep removes the staged file
+        except OSError:
+            pass
+
+
+def _remove_folders(folders: list) -> None:
+    for folder in folders:
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+_LAST_UPLOAD_SWEEP: dict = {}  # per staging folder
+
+
+def _sweep_stale_uploads(temp_dir: str, max_age_seconds: int = 86400, every_seconds: int = 600) -> None:
+    """Removes staged files a killed process left behind (older than a day), at most every ten minutes
+    (listing the folder on every upload would cost each request, inside its lock)."""
+    now = time.time()
+    if now - _LAST_UPLOAD_SWEEP.get(temp_dir, 0.0) < every_seconds:
+        return
+    _LAST_UPLOAD_SWEEP[temp_dir] = now
+    try:
+        names = os.listdir(temp_dir)
+    except OSError:
+        return
+    for name in names:
+        full = os.path.join(temp_dir, name)
+        try:
+            if name.startswith(publish_paths.STAGING_PREFIX) and time.time() - os.path.getmtime(full) > max_age_seconds:
+                os.remove(full)
+        except OSError:
+            pass  # gone already (another sweep), or not removable: the others still get their turn
+
+
+def _publish_json_object(request) -> Optional[dict]:
+    try:
+        body = request.json_body
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
 
 def _translations_for(lang: str) -> Translations:
     if lang not in _TRANSLATIONS_CACHE:
@@ -249,12 +447,14 @@ def _extract_vault_id(request) -> str:
         vault_id = request.matchdict.get("vault_id")
         if vault_id:
             return vault_id
-    vault_id = request.params.get("vault_id")
+    vault_id = _routing_params(request).get("vault_id")
     if vault_id:
         return vault_id
     vault_id = request.headers.get("obs-id")
     if vault_id:
         return vault_id
+    if request.headers.get("obs-path"):
+        return ""  # an upload: its body is the published file, not routing information
     try:
         if request.body:
             body = request.json_body
@@ -262,6 +462,64 @@ def _extract_vault_id(request) -> str:
     except Exception:
         pass
     return ""
+
+def _canonical_rows(base: str, rows: list) -> list:
+    """The rows with ONE entry per file, under its canonical spelling (an older upload stored "./b.md"):
+    the row stored under the canonical spelling wins, and a row naming a path outside the vault is
+    dropped. Everything the page route reads from the rows (what is published, permalinks, the
+    description and image, the index file, the navigation) goes through this, so none of it
+    compares a raw spelling with a canonical one."""
+    kept = {}
+    for f in rows:
+        rel = _canonical_publish_path(base, f["path"])
+        if rel is None or (rel in kept and f["path"] != rel):
+            continue
+        kept[rel] = {**f, "path": rel}
+    return list(kept.values())
+
+
+def _canonical_keys(base: str, mapping: dict) -> dict:
+    kept = {}
+    for key, value in mapping.items():
+        rel = _canonical_publish_path(base, key) or key
+        if rel not in kept or key == rel:  # the entry under the canonical spelling wins
+            kept[rel] = value
+    return kept
+
+
+def _file_of_row(base: str, rel: str) -> Optional[str]:
+    """The file a row's path names, if it is one inside the vault; None otherwise (through the gateway)."""
+    try:
+        target = publish_paths.resolve(base, rel, disk_limits=False, staging_names=False)
+    except InvalidPublishPath:
+        return None
+    return target.abs if os.path.isfile(target.abs) else None
+
+
+def _is_published(request, base: str, owner: str, vault_id: str, rel: str) -> bool:
+    """Whether a file has a row (under its canonical spelling, or an older upload's spelling of it):
+    the rows are what is published, a file on the disk without one is not."""
+    if unstorable_reason(request.repository, rel):
+        return False  # e.g. "x.md " on CUBRID, whose padded key would match the row of "x.md"
+    if request.repository.get_published_file(owner, vault_id, rel) is not None:
+        return True
+    return bool(_other_publish_spellings(request, base, owner, vault_id, rel))
+
+
+def _alias_holder(request, vault_id: str, alias: str):
+    """The path that holds an alias in this vault now (the alias key is per vault), or None."""
+    return request.repository.get_published_file_by_alias(request.context.owner, vault_id, alias)
+
+
+def _routing_params(request):
+    """The parameters that may name an owner or vault. WebOb's `params` also holds a form-encoded
+    or multipart BODY: an upload (an `obs-path` header) is the published file, so for it only the
+    query string counts."""
+    if request.headers.get("obs-path"):
+        query = getattr(request, "GET", None)
+        return query if query is not None else request.params
+    return request.params
+
 
 def _extract_target_owner(request) -> Optional[str]:
     """Site collaboration (36_실제_아키텍처_전환_Site_collaboration.md) needs the caller to
@@ -271,12 +529,14 @@ def _extract_target_owner(request) -> Optional[str]:
     -> JSON body) so every existing calling convention gets the same new field for free. Returns
     None (not "") when absent, so VaultContext can cleanly distinguish "no override given"
     (preserve the exact old self-owned behavior) from an empty string."""
-    owner = request.params.get("owner")
+    owner = _routing_params(request).get("owner")
     if owner:
         return owner
     owner = request.headers.get("obs-owner")
     if owner:
         return owner
+    if request.headers.get("obs-path"):
+        return None  # an upload: its body is the published file, not routing information
     try:
         if request.body:
             body = request.json_body
@@ -332,13 +592,20 @@ class VaultContext:
         target_owner = _extract_target_owner(request)
 
         self.__acl__ = []
+        # The vault id (from a header, parameter or body) and the owner become folder names under
+        # published/, publish_meta/ and so on: one that isn't a plain name ("../bob/v") would reach
+        # another owner's folders. Nothing is looked up or granted for it (a 403), as for an
+        # impersonated owner.
         if target_owner and caller_username and target_owner != caller_username:
             self.owner = target_owner
-            if _is_accepted_publish_collaborator(request, target_owner, self.vault_id, caller_username):
+            if _plain_folder_ids(request, target_owner, self.vault_id) \
+                    and _is_accepted_publish_collaborator(request, target_owner, self.vault_id, caller_username):
                 self.__acl__.append((Allow, f"user:{caller_username}", "publish-access"))
         else:
             self.owner = caller_username
-            if caller_username:
+            # (an empty id too: every route behind this factory is vault-scoped, and with no id the
+            # folders below would be the owner's own, e.g. publish_meta/<owner>/options.json)
+            if caller_username and _plain_folder_ids(request, caller_username, self.vault_id):
                 self.__acl__.append((Allow, f"user:{caller_username}", "vault-access"))
                 self.__acl__.append((Allow, f"user:{caller_username}", "publish-access"))
 
@@ -390,29 +657,175 @@ def get_vault_path(data_dir: str, owner_username: str, vault_id: str, repository
                              refuse_trailing_space=getattr(repository, "pads_key_spaces", False) is True)
 
 # Helper that resolves the publish metadata directory
+def publish_meta_folder(data_dir: str, owner_username: str, vault_id: str) -> str:
+    """data_dir/publish_meta/<owner>/<vault> (not created). The only place that builds it: an owner
+    or vault id that isn't a plain folder name ("..", "a/b") raises InvalidPublishPath, so no caller
+    can point it at another owner's folder. (Only that: a trailing space, which a database that pads
+    keys can't tell apart, is refused where the vault is opened, by publish_paths.plain_ids; here it
+    would only name a folder nothing writes.)"""
+    if not (is_plain_owner_name(owner_username) and is_plain_vault_id(vault_id)):
+        raise InvalidPublishPath(publish_paths.IDS)
+    return os.path.join(data_dir, "publish_meta", owner_username, vault_id)
+
+
 def get_publish_meta_dir(data_dir: str, owner_username: str, vault_id: str) -> str:
-    d = os.path.join(data_dir, "publish_meta", owner_username, vault_id)
+    d = publish_meta_folder(data_dir, owner_username, vault_id)
     os.makedirs(d, exist_ok=True)
     return d
 
+_ACCESS_CONTROL_FILES = frozenset({"passwords.json"})
+_LISTS_OF_OBJECTS = frozenset({"passwords.json", "shares.json"})  # every reader calls .get() on each item
+
+
+def _well_formed(filename: str, loaded, fallback) -> bool:
+    if not isinstance(loaded, type(fallback)):
+        return False
+    return not (filename in _LISTS_OF_OBJECTS and any(not isinstance(item, dict) for item in loaded))
+
+
 def load_publish_meta(data_dir: str, owner_username: str, vault_id: str, filename: str, default=None):
-    meta_dir = get_publish_meta_dir(data_dir, owner_username, vault_id)
-    path = os.path.join(meta_dir, filename)
+    # A read: it must not create the vault's folder (a lookup of an id that was never published).
+    path = os.path.join(publish_meta_folder(data_dir, owner_username, vault_id), filename)
     if os.path.exists(path):
+        fallback = default if default is not None else {}
         try:
             with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+                loaded = json.load(f)
+            # `[]` or `null` in a file that holds an object (or the other way round) would crash
+            # every reader: it reads as empty, as an unreadable file does.
+            if _well_formed(filename, loaded, fallback):
+                return loaded
+            error = ValueError(f"{filename} holds the wrong kind of JSON")
+        except Exception as e:
+            error = e
+        if filename in _ACCESS_CONTROL_FILES:
+            # Reading it as "no passwords" would serve a protected site to everyone.
+            raise ValueError(f"publish metadata {filename!r} of vault {vault_id!r} is unreadable: {error}")
     return default if default is not None else {}
+
+_SET_ASIDE_LOCK = threading.Lock()
+
+
+def _keep_a_copy(path: str) -> str:
+    """A copy of a damaged file as `<name>.corrupt-<ms>` (raises OSError if it can't be made). The
+    file itself stays where it is until the save that replaces it: a file that went missing in
+    between would read as "no passwords" and open a protected site."""
+    aside = f"{path}.corrupt-{int(time.time() * 1000)}"
+    try:
+        os.link(path, aside)  # the damaged file is replaced, never edited in place: the link keeps its content
+    except FileExistsError:
+        if os.path.samefile(path, aside):
+            return aside  # the same damaged file, kept in this very millisecond already
+        aside = f"{aside}-{uuid.uuid4().hex[:6]}"
+        shutil.copy2(path, aside)
+    except OSError:
+        shutil.copy2(path, aside)
+    return aside
+
+
+def _parsed_as(path: str, default):
+    """The file's content if it is JSON of the default's kind; raises ValueError (or UnicodeDecodeError) if not."""
+    with open(path, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    if not _well_formed(os.path.basename(path), loaded, default):
+        raise ValueError("wrong kind of JSON")
+    return loaded
+
+
+def load_publish_meta_for_update(data_dir: str, owner_username: str, vault_id: str, filename: str, default):
+    """What a read-modify-write view starts from. A file that can't be read, or holds the wrong
+    kind of JSON, is kept aside as `<name>.corrupt-<ms>` and logged, and the view starts from the
+    default: the owner can repair a damaged file through the API (a reader that gates access
+    refuses to serve while it is damaged), and nothing is replaced unseen. If the file can't be
+    kept aside, this raises (the view answers 500) rather than let the save destroy the only copy."""
+    path = os.path.join(publish_meta_folder(data_dir, owner_username, vault_id), filename)
+    if not os.path.exists(path):
+        return default
+    try:
+        return _parsed_as(path, default)
+    except FileNotFoundError:
+        return default  # another request handled it between the check and the open
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        pass
+    with _SET_ASIDE_LOCK:  # re-read under the lock: a request that repaired it first must not lose its file
+        try:
+            return _parsed_as(path, default)
+        except FileNotFoundError:
+            return default
+        except (ValueError, UnicodeDecodeError, RecursionError) as e:
+            try:
+                aside = _keep_a_copy(path)
+            except FileNotFoundError:
+                return default  # replaced by another request in the meantime
+            logger.error(f"publish metadata {filename!r} of vault={vault_id!r} can't be read ({e}); kept as {aside!r}, starting a new one")
+            return default
+
 
 def save_publish_meta(data_dir: str, owner_username: str, vault_id: str, filename: str, data):
     meta_dir = get_publish_meta_dir(data_dir, owner_username, vault_id)
     path = os.path.join(meta_dir, filename)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    # Written aside and renamed: a reader never sees a half-written file.
+    temp = os.path.join(meta_dir, f".{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
 
 _METADATA_CACHE_FILENAME = "metadata_cache.json"
+class _CacheLock:
+    """A lock that can be weakly referenced (threading.Lock can't), so unused ones are dropped."""
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
+_METADATA_CACHE_LOCKS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
+_METADATA_CACHE_LOCKS_GUARD = threading.Lock()
+
+
+def _metadata_cache_lock(owner_username: str, vault_id: str) -> _CacheLock:
+    """The lock of one vault's cache file (per process): only writers of the same file wait. The
+    caller's reference keeps it alive while in use; afterwards it is dropped."""
+    with _METADATA_CACHE_LOCKS_GUARD:
+        lock = _METADATA_CACHE_LOCKS.get((owner_username, vault_id))
+        if lock is None:
+            lock = _METADATA_CACHE_LOCKS[(owner_username, vault_id)] = _CacheLock()
+        return lock
+
+
+def _load_metadata_cache_for_update(data_dir: str, owner_username: str, vault_id: str, set_aside: bool = True) -> dict:
+    """The cache to add to. A file that can't be parsed (cut short by a crash under the old
+    non-atomic writes, edited by hand) is kept aside as `<name>.corrupt-<ms>` and logged, not
+    silently replaced by a one-entry cache (`set_aside=False`, for a caller that writes only when it
+    changes something: the file is left alone and read as empty)."""
+    path = os.path.join(publish_meta_folder(data_dir, owner_username, vault_id), _METADATA_CACHE_FILENAME)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                return loaded
+            raise ValueError("not an object")
+        except (ValueError, UnicodeDecodeError, RecursionError) as e:  # not JSON, not UTF-8, not an object, nested too deep (an OSError is not "corrupt")
+            if not set_aside:
+                return {}
+            try:
+                aside = _keep_a_copy(path)  # raises when it can't: the damaged cache is not overwritten (the caller logs it)
+            except FileNotFoundError:
+                return {}  # replaced in the meantime
+            logger.error(f"metadata cache of vault={vault_id!r} can't be read ({e}); kept as {aside!r}, starting a new one")
+    return {}
 
 def _update_metadata_cache_entry(data_dir: str, owner_username: str, vault_id: str, path: str, file_path: str) -> None:
     """Keeps `metadata_cache.json` (see 28_실제_아키텍처_전환_Phase1_노트본문.md, pumice repo)
@@ -420,24 +833,30 @@ def _update_metadata_cache_entry(data_dir: str, owner_username: str, vault_id: s
     "compute once at upload time" pattern rather than re-parsing the whole vault on every page
     view. Non-markdown files (media, publish.css/js, ...) get a `null` entry, matching what real
     Obsidian's own /cache/{uid} payload does for non-note paths (confirmed via 27_...md)."""
-    cache = load_publish_meta(data_dir, owner_username, vault_id, _METADATA_CACHE_FILENAME, {})
+    if not os.path.isfile(file_path):
+        return  # removed in the meantime: no entry for a file that is gone
+    entry = None
     if path.lower().endswith(".md"):
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 raw_md = f.read()
-            cache[path] = extract_metadata_cache_entry(raw_md)
+            entry = extract_metadata_cache_entry(raw_md)
         except Exception as e:
-            logger.error(f"Failed to update metadata cache entry for '{path}' in vault={vault_id}: {e}")
-            cache[path] = None
-    else:
-        cache[path] = None
-    save_publish_meta(data_dir, owner_username, vault_id, _METADATA_CACHE_FILENAME, cache)
+            logger.error(f"Failed to update metadata cache entry for {path!r} in vault={vault_id!r}: {e}")
+    with _metadata_cache_lock(owner_username, vault_id):  # uploads of different paths run at once: one file, one writer at a time
+        cache = _load_metadata_cache_for_update(data_dir, owner_username, vault_id)
+        if not os.path.isfile(file_path):
+            return  # removed while the note was being read: its removal clears the entry under this lock
+        get_publish_meta_dir(data_dir, owner_username, vault_id)  # creates the folder for the save below
+        cache[path] = entry
+        save_publish_meta(data_dir, owner_username, vault_id, _METADATA_CACHE_FILENAME, cache)
 
 def _remove_metadata_cache_entry(data_dir: str, owner_username: str, vault_id: str, path: str) -> None:
-    cache = load_publish_meta(data_dir, owner_username, vault_id, _METADATA_CACHE_FILENAME, {})
-    if path in cache:
-        del cache[path]
-        save_publish_meta(data_dir, owner_username, vault_id, _METADATA_CACHE_FILENAME, cache)
+    with _metadata_cache_lock(owner_username, vault_id):
+        cache = _load_metadata_cache_for_update(data_dir, owner_username, vault_id, set_aside=False)
+        if path in cache:
+            del cache[path]
+            save_publish_meta(data_dir, owner_username, vault_id, _METADATA_CACHE_FILENAME, cache)
 
 @view_config(route_name='root', permission='authenticated')
 def root_view(request):
@@ -949,18 +1368,33 @@ def _find_root_asset_href(files: list, filename: str, url_prefix: str) -> Option
 def publish_list_view(request):
     try:
         vault_id = request.context.vault_id
+        if not vault_id:  # it would name the owner's whole published/ folder
+            return Response(body=json.dumps({"error": "Missing vault id"}).encode("utf-8"), status=400, content_type="application/json")
         files = request.repository.get_published_files(request.context.owner, vault_id)
 
         data_dir = request.registry.settings.get("data_dir")
-        published_base = os.path.join(data_dir, "published", request.context.owner, vault_id)
+        published_base = publish_paths.vault_base(data_dir, request.repository, request.context.owner, vault_id)
+
+        # One entry per file, under its canonical spelling: rows an older upload stored as "./b.md"
+        # next to "b.md" would otherwise look like a second file (and a client removing it would
+        # remove the real one).
+        collapsed = {}
+        for f in files:
+            canonical = _canonical_publish_path(published_base, f["path"])
+            key = f["path"] if canonical is None else canonical
+            if key in collapsed and f["path"] != key:
+                continue
+            collapsed[key] = {**f, "path": key}
 
         enriched_files = []
-        for f in files:
-            file_path = os.path.join(published_base, f["path"])
+        for f in collapsed.values():
+            file_path = _file_of_row(published_base, f["path"])
             ctime_ms = 0
             mtime_ms = 0
             size = 0
             try:
+                if file_path is None:
+                    raise ValueError("a stale row naming a path outside the vault, or a folder: report no file")
                 stat = os.stat(file_path)
                 ctime_ms = int(stat.st_ctime * 1000)
                 mtime_ms = int(stat.st_mtime * 1000)
@@ -978,7 +1412,7 @@ def publish_list_view(request):
         return {"files": enriched_files, "owner": True}
     except Exception as e:
         logger.error(f"HTTP publish_list failed: {e}")
-        return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
+        return Response(body=json.dumps({"error": "Internal server error"}).encode("utf-8"), status=500, content_type="application/json")
 
 @view_config(route_name='publish_upload', renderer='json', permission='publish-access')
 def publish_upload_view(request):
@@ -991,7 +1425,8 @@ def publish_upload_view(request):
         obs_image_enc = request.headers.get("obs-image")
         obs_aliases_enc = request.headers.get("obs-aliases")
 
-        if not obs_path_enc or not obs_hash:
+        # (an empty vault id never gets here: VaultContext grants nothing for it; checked again as defence in depth)
+        if not vault_id or not obs_path_enc or not obs_hash:
             return Response(body=json.dumps({"error": "Missing obs-id, obs-path or obs-hash header"}).encode("utf-8"), status=400, content_type="application/json")
 
         path = unquote(obs_path_enc)
@@ -1005,45 +1440,135 @@ def publish_upload_view(request):
                 if isinstance(parsed, list):
                     aliases = [a for a in parsed if isinstance(a, str) and a]
             except Exception as e:
-                logger.warning(f"Ignoring malformed obs-aliases header for path={path}: {e}")
+                logger.warning(f"Ignoring malformed obs-aliases header for path={path!r}: {e}")
 
-        # File storage location: data_dir/published/username/vault_id/path
+        # File storage location: data_dir/published/username/vault_id/path, from publish_paths only.
+        # One spelling per file ("./b.md", "a/../b.md" and "b.md" are the same file on disk), so the
+        # rows, aliases and caches below never hold two entries for it.
         data_dir = request.registry.settings.get("data_dir")
         username = request.context.owner
-        published_base = os.path.abspath(os.path.join(data_dir, "published", username, vault_id))
-        dest_file_path = os.path.abspath(os.path.join(published_base, path))
-        
-        if not dest_file_path.startswith(published_base):
-            return Response(body=json.dumps({"error": "Path traversal detected"}).encode("utf-8"), status=400, content_type="application/json")
-            
-        os.makedirs(os.path.dirname(dest_file_path), exist_ok=True)
-        
-        body_data = request.body
-        with open(dest_file_path, "wb") as f:
-            f.write(body_data)
-            
-        if permalink:
-            existing = request.repository.get_published_file_by_permalink(request.context.owner, vault_id, permalink)
-            if existing and existing["path"] != path:
-                logger.warning(
-                    f"permalink collision: '{permalink}' now points to '{path}' "
-                    f"(was '{existing['path']}') in vault={vault_id}"
+        try:
+            published_base = publish_paths.vault_base(data_dir, request.repository, username, vault_id)
+            target = publish_paths.resolve(published_base, path)
+        except InvalidPublishPath as e:
+            return Response(body=json.dumps({"error": e.message}).encode("utf-8"), status=400, content_type="application/json")
+        path, dest_file_path = target.rel, target.abs
+        if os.path.isdir(dest_file_path):
+            return Response(body=json.dumps({"error": "Path is a folder, not a file"}).encode("utf-8"), status=400, content_type="application/json")
+        field_error = _publish_upload_fields_error(request.repository, path, obs_hash, permalink, description, image, aliases)
+        if field_error:
+            return Response(body=json.dumps({"error": field_error}).encode("utf-8"), status=400, content_type="application/json")
+
+        if os.path.isfile(published_base):
+            # An older version let an upload of "." create a regular file where the vault's folder
+            # belongs, which would fail every upload here. Moved aside (not deleted), the vault
+            # publishes again.
+            with _STRAY_FOLDER_LOCK:
+                if os.path.isfile(published_base):  # not moved by a concurrent upload meanwhile
+                    aside = f"{published_base}.not-a-folder-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
+                    try:
+                        mode = os.lstat(published_base).st_mode
+                        if not (S_ISREG(mode) or S_ISLNK(mode)):  # a link to a file counts: it isn't a folder either
+                            raise FileNotFoundError  # a folder by now: another process was first
+                        os.replace(published_base, aside)
+                        logger.warning(f"publish_upload: {published_base!r} was a regular file, not the vault's folder; moved to {aside!r}")
+                    except OSError:
+                        if os.path.isfile(published_base):
+                            raise  # still there and couldn't be moved: a real failure
+                        # else another server process moved it first (the lock is per process, so
+                        # the lstat above narrows that race, it can't close it)
+        # One upload of a path at a time, from staging to placing the file. Its own lock namespace
+        # ("publish/<vault>": a plain vault id has no "/"), so it excludes only other publish uploads,
+        # not the sync service's work on a synced file of the same path or a purge of the vault.
+        temp_dir = os.path.join(data_dir, "publish_uploads")
+        body_data = request.body  # read before the lock: a slow client must not hold the path
+        with path_locks.path_lock(request.context.owner, f"publish/{vault_id}", path):
+            staged, made_dirs, committed, previous = None, [], False, None
+            try:
+                staged, made_dirs = _stage_published_file(dest_file_path, body_data, temp_dir)
+                # Other spellings of this file that an older upload stored ("./b.md"): looked up now (a
+                # vault with none is remembered, so this costs one query per vault), removed once the
+                # new row is committed -- a failed upload leaves them as they were. Looked up before the
+                # permalink check, so another spelling of this very file isn't reported as a collision.
+                others = _other_publish_spellings(request, published_base, request.context.owner, vault_id, path)
+
+                if permalink:
+                    existing = request.repository.get_published_file_by_permalink(request.context.owner, vault_id, permalink)
+                    if existing and existing["path"] != path and existing["path"] not in others:
+                        logger.warning(
+                            f"permalink collision: {permalink!r} now points to {path!r} "
+                            f"(was {existing['path']!r}) in vault={vault_id!r}"
+                        )
+
+                # Row and aliases in one transaction, then the file: a failed insert leaves the old file
+                # and row alone; the file is never published without its row. The previous row is kept
+                # for the rare failure of the final rename.
+                previous = request.repository.get_published_file(request.context.owner, vault_id, path)
+                taken_over = []  # (alias, the other file it belonged to): the alias key is per vault
+                for alias in aliases:
+                    holder = request.repository.get_published_file_by_alias(request.context.owner, vault_id, alias.lower())
+                    if holder and holder != path:
+                        taken_over.append((alias.lower(), holder))
+                request.repository.add_published_file(
+                    request.context.owner, vault_id, path, obs_hash,
+                    permalink=permalink, description=description, image=image, aliases=aliases,
                 )
+                committed = True
+                _place_published_file(staged, dest_file_path)
+            except BaseException as e:
+                if staged:
+                    try:
+                        os.remove(staged)
+                    except OSError:
+                        pass
+                _remove_folders(made_dirs)
+                if committed:  # the file couldn't be placed: the row goes back to what it was
+                    try:
+                        if previous is None:
+                            request.repository.remove_published_file(request.context.owner, vault_id, path)
+                            request.repository.set_published_file_aliases(request.context.owner, vault_id, path, [])
+                        else:
+                            request.repository.add_published_file(
+                                request.context.owner, vault_id, path, previous["hash"],
+                                permalink=previous["permalink"], updated_at_ms=previous["updated_at_ms"],
+                                description=previous["description"], image=previous["image"],
+                                aliases=[a for a in previous["aliases"] if _alias_holder(request, vault_id, a) in (None, path)])
+                        for alias, holder in taken_over:
+                            kept = request.repository.get_published_file(request.context.owner, vault_id, holder)
+                            if kept is not None and alias not in kept["aliases"] and _alias_holder(request, vault_id, alias) is None:
+                                request.repository.set_published_file_aliases(
+                                    request.context.owner, vault_id, holder, kept["aliases"] + [alias])
+                    except Exception as undo_error:
+                        logger.error(f"publish_upload: couldn't undo the row of {path!r} in vault={vault_id!r}: {undo_error}")
+                if isinstance(e, OSError) and e.errno in (errno.ENOTDIR, errno.EEXIST, errno.EISDIR, errno.ENAMETOOLONG, errno.ELOOP):
+                    logger.warning(f"publish_upload: {path!r} in vault={vault_id!r} refused by the file system: {e}")
+                    # A file already sits where a folder of this path would go (`a.md/b.md`), or a name
+                    # is too long for the disk.
+                    return Response(body=json.dumps({"error": "Invalid path"}).encode("utf-8"), status=400, content_type="application/json")
+                raise
+            # Inside the path lock: another upload of this path can't refresh the cache from other bytes.
+            try:
+                _update_metadata_cache_entry(data_dir, username, vault_id, path, dest_file_path)
+            except Exception as e:  # the file is published and its row stored: this only refreshes a derived cache
+                logger.error(f"Failed to update the metadata cache for {path!r} in vault={vault_id!r}: {e}")
+        logger.info(f"Published file saved: vault={vault_id!r}, path={path!r}, hash={obs_hash!r}")
 
-        request.repository.add_published_file(
-            request.context.owner, vault_id, path, obs_hash,
-            permalink=permalink, description=description, image=image,
-        )
-        request.repository.set_published_file_aliases(request.context.owner, vault_id, path, aliases)
-        logger.info(f"Published file saved: vault={vault_id}, path={path}, hash={obs_hash}")
+        # The legacy spellings go last: the file never lags behind its committed row because of this
+        # step, and a failure here (they are only stale rows) is logged, not an error for the upload.
+        for other in others:
+            try:
+                request.repository.remove_published_file(request.context.owner, vault_id, other)
+                request.repository.set_published_file_aliases(request.context.owner, vault_id, other, [])
+                _remove_metadata_cache_entry(data_dir, username, vault_id, other)
+            except Exception as e:
+                logger.error(f"publish_upload: couldn't clear the old spelling {other!r} in vault={vault_id!r}: {e}")
 
-        _update_metadata_cache_entry(data_dir, username, vault_id, path, dest_file_path)
         _warm_plugin_resolve_cache(request, username, vault_id, dest_file_path, data_dir)
 
         return {"ok": True}
     except Exception as e:
         logger.error(f"HTTP publish_upload failed: {e}")
-        return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
+        return Response(body=json.dumps({"error": "Internal server error"}).encode("utf-8"), status=500, content_type="application/json")
 
 def _warm_plugin_resolve_cache(request, owner: str, vault_id: str, file_path: str, data_dir: str) -> None:
     """Eagerly resolves this note's enabled plugins right after upload and persists the result
@@ -1075,75 +1600,132 @@ def _warm_plugin_resolve_cache(request, owner: str, vault_id: str, file_path: st
             cache_get=cache_get, cache_set=cache_set,
         )
     except Exception as e:
-        logger.error(f"Failed to eagerly warm plugin resolve cache for vault '{vault_id}': {e}")
+        logger.error(f"Failed to eagerly warm plugin resolve cache for vault {vault_id!r}: {e}")
 
 @view_config(route_name='publish_remove', renderer='json', permission='publish-access')
 def publish_remove_view(request):
     try:
         # Obsidian Publish format: JSON body {path, id, token}
-        body = request.json_body
+        body = _publish_json_object(request)
+        if body is None:
+            return Response(body=json.dumps({"error": "Invalid JSON body"}).encode("utf-8"), status=400, content_type="application/json")
         path = body.get("path")
         vault_id = request.context.vault_id
+        if not vault_id:  # defence in depth, as in the upload: VaultContext already grants nothing for it
+            return Response(body=json.dumps({"error": "Missing vault id"}).encode("utf-8"), status=400, content_type="application/json")
         if not path:
             return Response(body=json.dumps({"error": "Missing path in body"}).encode("utf-8"), status=400, content_type="application/json")
 
         data_dir = request.registry.settings.get("data_dir")
         username = request.context.owner
-        published_base = os.path.abspath(os.path.join(data_dir, "published", username, vault_id))
-        dest_file_path = os.path.abspath(os.path.join(published_base, path))
-        
-        if dest_file_path.startswith(published_base) and os.path.exists(dest_file_path):
-            os.remove(dest_file_path)
-            try:
-                parent = os.path.dirname(dest_file_path)
-                while parent != published_base:
-                    if not os.listdir(parent):
-                        os.rmdir(parent)
-                        parent = os.path.dirname(parent)
-                    else:
-                        break
-            except Exception:
-                pass
-                
-        request.repository.remove_published_file(request.context.owner, vault_id, path)
-        # A removed file's old-URL redirects must go with it -- otherwise they'd point at
-        # content that no longer exists (see 22_aliases_리다이렉트_및_파비콘_자동감지.md).
-        request.repository.set_published_file_aliases(request.context.owner, vault_id, path, [])
-        _remove_metadata_cache_entry(data_dir, username, vault_id, path)
-        logger.info(f"Published file removed: vault={vault_id}, path={path}")
+        try:
+            published_base = publish_paths.vault_base(data_dir, request.repository, username, vault_id)
+        except InvalidPublishPath as e:
+            return Response(body=json.dumps({"error": e.message}).encode("utf-8"), status=400, content_type="application/json")
+        # A name like `.upload-x` is refused for a new upload, but an older published row of that name
+        # can still be removed (staging_names=False).
+        target, path_error = None, None
+        try:
+            target = publish_paths.resolve(published_base, path, staging_names=False)
+        except InvalidPublishPath as e:
+            if e.reason == publish_paths.TEXT:
+                return Response(body=json.dumps({"error": e.message}).encode("utf-8"), status=400, content_type="application/json")
+            path_error = e.message  # outside the vault, or the vault's own folder: no file can be named
+        dest_file_path = target.abs if target else None
+
+        # The string whose rows are cleared: the canonical path, or the sent one when it names no file.
+        reason = unstorable_reason(request.repository, path if path_error else target.rel)
+        if reason:  # e.g. "b.md " on CUBRID, where it would clear the row of "b.md"
+            return Response(body=json.dumps({"error": f"Path {reason}"}).encode("utf-8"), status=400, content_type="application/json")
+        if path_error:
+            # No file is touched. The rows, aliases and cache entry stored under this exact string
+            # (this vault's own; an older upload may have left one) are still cleared below.
+            logger.warning(f"publish_remove: {path!r} is not a path under vault {vault_id!r} ({path_error}); no file touched")
+        elif os.path.isdir(dest_file_path):
+            # A folder isn't a published file; a stale row stored under this very string
+            # (the path was a file once) is still cleared below.
+            path_error = "Path is a folder"
+            logger.warning(f"publish_remove: {path!r} is a folder in vault {vault_id!r}; no file touched")
+
+        # Removal and upload of one path take the same lock: neither can interleave with the other's
+        # file, rows and cache. (The sent spelling and the canonical one, in ONE call.)
+        lock_paths = [path] + ([target.rel] if target and target.rel != path else [])
+        with path_locks.path_lock(request.context.owner, f"publish/{vault_id}", *lock_paths):
+            if not path_error and os.path.exists(dest_file_path):
+                try:
+                    os.remove(dest_file_path)
+                except FileNotFoundError:
+                    pass  # a concurrent removal (a retried request) was first: the rows below still get cleared
+                try:
+                    parent = os.path.dirname(dest_file_path)
+                    while parent != published_base:
+                        if not os.listdir(parent):
+                            os.rmdir(parent)
+                            parent = os.path.dirname(parent)
+                        else:
+                            break
+                except Exception:
+                    pass
+
+            # The sent spelling, the normalized one an upload stores, and any other spelling of the same
+            # file an older upload stored ("./b.md" and "a/../b.md" for "b.md").
+            spellings = [path]
+            if target is not None and target.rel != path and not unstorable_reason(request.repository, target.rel):
+                spellings.append(target.rel)  # also for a folder: a row of the file it replaced ("sub/" clears "sub")
+            if not path_error:
+                for stored in [target.rel] + _other_publish_spellings(request, published_base, request.context.owner, vault_id, target.rel):
+                    if stored not in spellings:
+                        spellings.append(stored)
+            for spelling in spellings:
+                request.repository.remove_published_file(request.context.owner, vault_id, spelling)
+                # A removed file's old-URL redirects must go with it -- otherwise they'd point at
+                # content that no longer exists (see 22_aliases_리다이렉트_및_파비콘_자동감지.md).
+                request.repository.set_published_file_aliases(request.context.owner, vault_id, spelling, [])
+                try:
+                    _remove_metadata_cache_entry(data_dir, username, vault_id, spelling)
+                except Exception as e:  # a derived cache: the file and rows are gone, finish the removal
+                    logger.error(f"publish_remove: couldn't update the metadata cache for {spelling!r} in vault={vault_id!r}: {e}")
+        if not path_error:
+            logger.info(f"Published file removed: vault={vault_id!r}, path={path!r}")
 
         return {"ok": True}
     except Exception as e:
         logger.error(f"HTTP publish_remove failed: {e}")
-        return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
+        return Response(body=json.dumps({"error": "Internal server error"}).encode("utf-8"), status=500, content_type="application/json")
 
 @view_config(route_name='publish_download', permission='publish-access')
 def publish_download_view(request):
     try:
-        body = request.json_body
+        body = _publish_json_object(request)
+        if body is None:
+            return Response("Invalid JSON body", status=400)
         vault_id = request.context.vault_id
         file_path = body.get("path")
-        if not file_path:
+        if not vault_id or not file_path:  # (an empty vault id: defence in depth, see the upload)
             return Response("Missing id or path", status=400)
 
         data_dir = request.registry.settings.get("data_dir")
         username = request.context.owner
-        published_base = os.path.abspath(os.path.join(data_dir, "published", username, vault_id))
-        dest_file_path = os.path.abspath(os.path.join(published_base, file_path))
-
-        if not dest_file_path.startswith(published_base):
+        try:
+            published_base = publish_paths.vault_base(data_dir, request.repository, username, vault_id)
+            target = publish_paths.resolve(published_base, file_path, staging_names=False)  # row-gated below
+        except InvalidPublishPath as e:
+            if e.reason in (publish_paths.TEXT, publish_paths.IDS):
+                return Response("Invalid path", status=400)
             return Response("Forbidden", status=403)
 
-        if not os.path.exists(dest_file_path):
+        # Only a file with a row is published: a file on the disk without one (a leftover of an old
+        # failure) is not served, however its path is spelled.
+        if not _is_published(request, published_base, username, vault_id, target.rel) or not os.path.isfile(target.abs):
             return Response("Not found", status=404)
 
-        with open(dest_file_path, "rb") as f:
+        with open(target.abs, "rb") as f:
             data = f.read()
 
         return Response(body=data, content_type="application/octet-stream")
     except Exception as e:
         logger.error(f"HTTP publish_download failed: {e}")
-        return Response(str(e), status=500)
+        return Response("Internal server error", status=500)
 
 _PUBLISH_MEDIA_MIME_TYPES = {
     ".png": "image/png",
@@ -1241,6 +1823,10 @@ def _search_note_bodies(cache: dict, query: str, limit: int = _SEARCH_RESULT_LIM
 
 
 def _render_publish_page(request, username: str, vault_id: str, path: str, via_custom_domain_route: bool):
+    if publish_paths.text_error(path, disk_limits=False, staging_names=False) or not _plain_folder_ids(request, username, vault_id):
+        # e.g. "%00" in the path, or ".." as the owner or vault in the URL: no lookup can take it,
+        # and the folders below are built from these.
+        return Response("Page not found", status=404)
     lang = detect_lang(request)
     url_prefix, is_custom_domain, domain = _resolve_publish_url_prefix(request.repository, username, vault_id)
 
@@ -1258,7 +1844,7 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
         return HTTPMovedPermanently(location=target)
 
     data_dir = request.registry.settings.get("data_dir")
-    published_base = os.path.abspath(os.path.join(data_dir, "published", username, vault_id))
+    published_base = publish_paths.vault_base(data_dir, request.repository, username, vault_id)
 
     # Real Obsidian Publish's client-side renderer (see 27_실제_퍼블리시_사이트_아키텍처_조사.md/
     # 28_실제_아키텍처_전환_Phase1_노트본문.md, pumice repo) fetches a whole-vault metadata cache
@@ -1269,17 +1855,31 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
     # with them -- an actual vault file literally named "_cache.json"/"_search" (or under a
     # "_raw/" folder) is assumed not to occur in practice; if it ever does, the reserved path
     # wins.
+    # What is published is what has a row. `_raw/` asks for its one row; the other branches below
+    # share the vault's rows, in their canonical spelling (see _canonical_rows).
+    if path.startswith("_raw/"):
+        try:
+            raw = publish_paths.resolve(published_base, path[len("_raw/"):], disk_limits=False, staging_names=False)
+        except InvalidPublishPath:
+            return Response("Not found", status=404)
+        if not _is_published(request, published_base, username, vault_id, raw.rel) or not os.path.isfile(raw.abs):
+            return Response("Not found", status=404)
+        with open(raw.abs, "rb") as f:
+            raw_bytes = f.read()
+        return Response(body=raw_bytes, content_type="text/markdown; charset=utf-8")
+
+    published_files = _canonical_rows(published_base, request.repository.get_published_files(username, vault_id))
+    published_paths = {f["path"] for f in published_files}
+
     if path == "_cache.json":
         cache = load_publish_meta(data_dir, username, vault_id, "metadata_cache.json", {})
+        cache = {key: entry for key, entry in _canonical_keys(published_base, cache).items() if key in published_paths}
         # Permalinks live in the DB (get_published_files), not the markdown-derived cache file,
         # so they're merged in here rather than baked into metadata_cache.json -- a permalink can
         # change independently of a note's content, and this way there's nothing to go stale.
         # The client renderer needs this to turn a `[[wikilink]]` target into the same pretty URL
         # parse_wikilinks already produces server-side (see 19_permalink_지원.md).
-        permalink_by_path = {
-            f["path"]: f["permalink"] for f in request.repository.get_published_files(username, vault_id)
-            if f.get("permalink")
-        }
+        permalink_by_path = {f["path"]: f["permalink"] for f in published_files if f.get("permalink")}
         enriched = {}
         for file_path_key, entry in cache.items():
             if entry is None:
@@ -1296,14 +1896,6 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
                 enriched_entry["permalink"] = permalink
             enriched[file_path_key] = enriched_entry
         return Response(body=json.dumps(enriched, ensure_ascii=False).encode("utf-8"), content_type="application/json")
-    if path.startswith("_raw/"):
-        raw_rel_path = path[len("_raw/"):]
-        raw_file_path = os.path.abspath(os.path.join(published_base, raw_rel_path))
-        if not raw_file_path.startswith(published_base) or not os.path.exists(raw_file_path):
-            return Response("Not found", status=404)
-        with open(raw_file_path, "rb") as f:
-            raw_bytes = f.read()
-        return Response(body=raw_bytes, content_type="text/markdown; charset=utf-8")
 
     # Full-text search (see 38_실제_아키텍처_전환_검색_그래프_실제화.md, pumice repo) -- a third
     # reserved sub-path alongside _cache.json/_raw/ above. Real Obsidian Publish's own client
@@ -1319,13 +1911,12 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
         except Exception:
             query = ""
         cache = load_publish_meta(data_dir, username, vault_id, _METADATA_CACHE_FILENAME, {})
-        results = _search_note_bodies(cache, query)
+        results = _search_note_bodies({key: entry for key, entry in _canonical_keys(published_base, cache).items() if key in published_paths}, query)
         return Response(body=json.dumps({"results": results}, ensure_ascii=False).encode("utf-8"), content_type="application/json")
 
-    # Fetched once and shared by both branches below -- used for permalink/description/image
+    # `published_files` (above) is shared by both branches below -- used for permalink/description/image
     # lookups on a note page, and for favicon/static-asset detection (both site-wide concerns)
     # on both.
-    published_files = request.repository.get_published_files(username, vault_id)
     favicon_links = _build_favicon_links(published_files, url_prefix)
     publish_css_href = _find_root_asset_href(published_files, "publish.css", url_prefix)
     publish_js_href = _find_root_asset_href(published_files, "publish.js", url_prefix) if is_custom_domain else None
@@ -1359,17 +1950,13 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
     # returning, so it gets the exact same permalink/alias/plugin handling as any other note.
     if not path:
         index_file = options["indexFile"]
+        if isinstance(index_file, str) and index_file:
+            index_file = _canonical_publish_path(published_base, index_file) or index_file
         has_index_file = index_file and any(f["path"] == index_file for f in published_files)
         if has_index_file:
             path = index_file
         else:
-            files = []
-            if os.path.isdir(published_base):
-                for root, _, fnames in os.walk(published_base):
-                    for fname in fnames:
-                        rel = os.path.relpath(os.path.join(root, fname), published_base)
-                        files.append(rel.replace(os.sep, "/"))
-            files = sorted(files)
+            files = sorted(rel for rel in published_paths if _file_of_row(published_base, rel))
             # The file-listing page never runs plugins (it has no note content of its own), so
             # search (see 28_실제_아키텍처_전환_Phase1_노트본문.md's Phase 3) can always load its
             # preload script here regardless of whether this vault has plugins enabled -- unlike
@@ -1393,17 +1980,18 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
     if resolved:
         path = resolved["path"]
 
-    file_path = os.path.abspath(os.path.join(published_base, path))
-
-    if not file_path.startswith(published_base):
+    try:
+        target = publish_paths.resolve(published_base, path, disk_limits=False, staging_names=False)
+    except InvalidPublishPath:
         return Response("Forbidden", status=403)
+    path, file_path = target.rel, target.abs
 
-    if not os.path.exists(file_path):
+    if path not in published_paths or not os.path.isfile(file_path):
         resolved_via_ext_fallback = False
-        if not os.path.splitext(file_path)[1]:
-            alt_path = file_path + ".md"
-            if os.path.exists(alt_path):
-                file_path = alt_path
+        if not os.path.splitext(file_path)[1] and path + ".md" in published_paths:
+            md_file = _file_of_row(published_base, path + ".md")
+            if md_file:
+                path, file_path = path + ".md", md_file
                 resolved_via_ext_fallback = True
 
         if not resolved_via_ext_fallback:
@@ -1411,12 +1999,14 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
             # 22_aliases_리다이렉트_및_파비콘_자동감지.md) -- matches real Obsidian's own routing
             # precedence: permalink -> literal path (+.md) -> aliases -> 404.
             alias_target = request.repository.get_published_file_by_alias(username, vault_id, path)
-            alias_file_path = os.path.abspath(os.path.join(published_base, alias_target)) if alias_target else None
-            if alias_target and alias_file_path.startswith(published_base) and os.path.exists(alias_file_path):
-                path = alias_target
-                file_path = alias_file_path
+            try:
+                alias = publish_paths.resolve(published_base, alias_target, disk_limits=False, staging_names=False) if alias_target else None
+            except InvalidPublishPath:
+                alias = None
+            if alias and alias.rel in published_paths and os.path.isfile(alias.abs):
+                path, file_path = alias.rel, alias.abs
             else:
-                return Response(f"Page not found: {path}", status=404)
+                return Response("Page not found", status=404)
 
     _, ext = os.path.splitext(file_path)
     ext = ext.lower()
@@ -1430,7 +2020,8 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
         with open(file_path, "r", encoding="utf-8") as f:
             md_content = f.read()
     except Exception as e:
-        return Response(f"Failed to read file: {e}", status=500)
+        logger.error(f"Failed to read published file {path!r} of vault {vault_id!r}: {e}")
+        return Response("Failed to read file", status=500)
 
     path_to_permalink = _build_path_to_permalink(published_files)
     processed_md = parse_wikilinks(strip_frontmatter(md_content), url_prefix, path_to_permalink)
@@ -1552,27 +2143,32 @@ def publish_serve_proxy_view(request):
 @view_config(route_name='publish_slugs', renderer='json', permission='authenticated')
 def publish_slugs_view(request):
     try:
-        body = request.json_body
-        ids = body.get("ids", [])
+        body = _publish_json_object(request)
+        ids = body.get("ids", []) if body is not None else None
+        if not isinstance(ids, list) or len(ids) > MAX_SLUG_LOOKUP_IDS:
+            return Response(body=json.dumps({"error": "Invalid ids"}).encode("utf-8"), status=400, content_type="application/json")
         owner = request.identity["username"]
         data_dir = request.registry.settings.get("data_dir")
         result = {}
         for vault_id in ids:
+            # One plain folder name each: an id like "../bob/v" would read another owner's site.json.
+            # Any other entry (not text, "a/b", "") is answered as itself, with no lookup, and the
+            # rest of the list is still served.
+            if not is_plain_vault_id(vault_id):
+                if isinstance(vault_id, str):
+                    result[vault_id] = vault_id
+                continue
             site = load_publish_meta(data_dir, owner, vault_id, "site.json", {})
             result[vault_id] = site.get("slug", vault_id)
         return result
     except Exception as e:
         logger.error(f"HTTP publish_slugs failed: {e}")
-        return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
+        return Response(body=json.dumps({"error": "Internal server error"}).encode("utf-8"), status=500, content_type="application/json")
 
 @view_config(route_name='publish_site', renderer='json', permission=NO_PERMISSION_REQUIRED)
 def publish_site_view(request):
     try:
-        body = {}
-        try:
-            body = request.json_body
-        except Exception:
-            pass
+        body = _publish_json_object(request) or {}
         slug = body.get("slug") or request.params.get("slug")
         if not slug:
             return Response(body=json.dumps({"error": "Missing slug"}).encode("utf-8"), status=400, content_type="application/json")
@@ -1597,7 +2193,7 @@ def publish_site_view(request):
         return Response(body=json.dumps({"error": "Not found"}).encode("utf-8"), status=404, content_type="application/json")
     except Exception as e:
         logger.error(f"HTTP publish_site failed: {e}")
-        return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
+        return Response(body=json.dumps({"error": "Internal server error"}).encode("utf-8"), status=500, content_type="application/json")
 
 @view_config(route_name='publish_customurl', renderer='json', permission='vault-access')
 def publish_customurl_view(request):
@@ -1750,7 +2346,8 @@ def publish_options_view(request):
         data_dir = request.registry.settings.get("data_dir")
         incoming = request.json_body.get("options")
         if isinstance(incoming, dict):
-            current = load_publish_meta(data_dir, owner, vault_id, "options.json", {})
+            before = _load_site_options(data_dir, owner, vault_id)
+            current = load_publish_meta_for_update(data_dir, owner, vault_id, "options.json", {})
             current.update({k: v for k, v in incoming.items() if k in _SITE_OPTIONS_DEFAULTS})
             save_publish_meta(data_dir, owner, vault_id, "options.json", current)
         return {"options": _load_site_options(data_dir, owner, vault_id)}
@@ -1768,7 +2365,7 @@ def publish_slug_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         owner = request.context.owner
-        site = load_publish_meta(data_dir, owner, vault_id, "site.json", {})
+        site = load_publish_meta_for_update(data_dir, owner, vault_id, "site.json", {})
         site["slug"] = slug
         site["host"] = host
         save_publish_meta(data_dir, owner, vault_id, "site.json", site)
@@ -1785,11 +2382,16 @@ def publish_password_view(request):
         owner = request.context.owner
 
         data_dir = request.registry.settings.get("data_dir")
-        passwords = load_publish_meta(data_dir, owner, vault_id, "passwords.json", [])
-
         name = body.get("name")
         pw = body.get("pw")
         del_name = body.get("del")
+        # A damaged file is a 500 for the list, a deletion and the sites it protects (a deletion that
+        # started from an empty list would leave the site with no password at all); adding a password
+        # keeps the damaged file aside and starts a list with that password in it.
+        if name and pw and not del_name:
+            passwords = load_publish_meta_for_update(data_dir, owner, vault_id, "passwords.json", [])
+        else:
+            passwords = load_publish_meta(data_dir, owner, vault_id, "passwords.json", [])
 
         if del_name:
             passwords = [p for p in passwords if p.get("name") != del_name]
@@ -1835,7 +2437,7 @@ def publish_share_invite_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         owner = request.context.owner
-        shares = load_publish_meta(data_dir, owner, vault_id, "shares.json", [])
+        shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
         new_share = {
             "uid": str(uuid.uuid4()),
             "email": email,
@@ -1861,7 +2463,7 @@ def publish_share_remove_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         owner = request.context.owner
-        shares = load_publish_meta(data_dir, owner, vault_id, "shares.json", [])
+        shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
         shares = [s for s in shares if s.get("uid") != share_uid]
         save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
         return {"ok": True}

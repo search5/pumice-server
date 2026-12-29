@@ -159,6 +159,7 @@ def test_no_startup_conversion_or_degraded_mode_remains():
 
 
 def test_pads_come_from_the_dialect(repo):
-    assert repo.pads_trailing_spaces is False and repo.pads_key_spaces is False
+    expected = repo.engine.dialect.name == "cubrid"  # only CUBRID pads; this repo is whatever DB the run uses
+    assert repo.pads_trailing_spaces is expected and repo.pads_key_spaces is expected
     assert SqlAlchemyMetadataRepository._pads_for("cubrid") is True
     assert SqlAlchemyMetadataRepository._pads_for("postgresql") is False

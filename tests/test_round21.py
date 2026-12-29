@@ -25,6 +25,8 @@ from test_service_conditional_delete import FakeContext, delta, repo, setup_vaul
 
 def test_a_known_file_that_becomes_unstorable_keeps_its_metadata(tmp_path, repo):  # noqa: F811
     servicer, note, _ = setup_vault(tmp_path, repo)
+    if repo.pads_trailing_spaces:
+        pytest.skip("this database already pads, so the name is never stored in the first place; the test switches padding on after storing it")
     (note.parent / "a.md ").write_text("ends in a space")
     servicer._scan_and_merge(str(note.parent), "alice", "vault1")
     assert repo.load_one("alice", "vault1", "a.md ")["is_deleted"] is False
