@@ -25,7 +25,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   WebSocket closed is dropped instead of logging an error. Deleting an account now also
   deletes its device tokens (they used to keep signing in, and would have passed to
   a later account of the same name); the remaining client-controlled paths and
-  vault ids in the sync service's log lines are quoted too.
+  vault ids in the sync service's log lines are quoted too. An open WebSocket sync
+  session now re-checks its device token and (for a shared vault) its share before
+  each operation: a revoked token, a deleted account or a removed collaborator is
+  refused at the next operation and has to `init` again, instead of keeping access
+  for as long as the connection stays open. Unexpected errors on the WebSocket and
+  a failed push's file move answer with a fixed message (the cause is in the server
+  log) instead of the exception text, which can hold server paths or database details.
 
 - A file name that isn't valid text (an unpaired surrogate, e.g. half an emoji in a
   Windows file name) made `unstorable_reason` raise on MySQL/MariaDB, so the Delta

@@ -144,7 +144,7 @@ def test_run_request_turns_an_unexpected_servicer_exception_into_an_internal_err
 
     assert sender.last["op"] == "error"
     assert sender.last["payload"]["code"] == "INTERNAL"
-    assert "delta boom" in sender.last["payload"]["message"]
+    assert sender.last["payload"]["message"] == "Internal server error"  # the cause is logged, not sent
 
 
 # ─── _run_stream_request: same, for streaming (download_req) ops ───────────────────────────
@@ -182,7 +182,7 @@ def test_run_stream_request_turns_an_unexpected_servicer_exception_into_an_inter
 
     assert sender.last["op"] == "error"
     assert sender.last["payload"]["code"] == "INTERNAL"
-    assert "download boom" in sender.last["payload"]["message"]
+    assert sender.last["payload"]["message"] == "Internal server error"
     assert session._stream_active is False
 
 
@@ -219,7 +219,7 @@ def test_run_push_turns_an_unexpected_finalize_exception_into_an_internal_error_
 
     err = sender.find("error")[-1]
     assert err["payload"]["code"] == "INTERNAL"
-    assert "push boom" in err["payload"]["message"]
+    assert err["payload"]["message"] == "Internal server error"
     assert session._stream_active is False
 
 

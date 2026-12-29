@@ -259,3 +259,21 @@ def test_init_with_a_last_known_change_id_that_isnt_an_integer_is_treated_as_non
     session, sender = make_session()
     send_envelope(session, "init", {"token": "tok", "vaultId": "vault1", "lastKnownChangeId": value})
     assert session.authenticated is True and sender.find("init_ok") and not sender.find("push")
+
+
+def test_a_revoked_token_or_removed_share_stops_an_open_session_at_its_next_op():
+    repo = FakeRepository()
+    repo.shares[("owner", "vault1", "alice")] = False
+    session, sender = make_session(repo)
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1", "vaultOwner": "owner"})
+    assert session.authenticated is True
+
+    del repo.shares[("owner", "vault1", "alice")]  # the owner removes the share
+    send_envelope(session, "delta_req", {"vaultId": "vault1"})
+    assert sender.last["payload"]["code"] == "PERMISSION_DENIED" and session.authenticated is False
+
+    repo.shares[("owner", "vault1", "alice")] = False
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1", "vaultOwner": "owner"})
+    repo.devices.clear()  # the admin deletes the account (its tokens go)
+    send_envelope(session, "delta_req", {"vaultId": "vault1"})
+    assert sender.last["payload"]["code"] == "UNAUTHENTICATED" and session.authenticated is False

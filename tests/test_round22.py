@@ -90,11 +90,12 @@ def test_a_600_character_path_uploads_on_sqlite(tmp_path):
     from pumice_server.service import SyncServiceServicer
     servicer = SyncServiceServicer(data_dir=str(tmp_path), repository=r)
     (tmp_path / "vaults" / "alice" / "vault1").mkdir(parents=True)
+    import os
+    if os.pathconf(str(tmp_path), "PC_NAME_MAX") < 500:
+        pytest.skip("the filesystem's own name limit")
     rel = "d" * 100 + "/" + "n" * 496 + ".md"
     data = b"x"
     ok, err = servicer.finalize_pushed_file("alice", "vault1", rel, data, 1, 1, hashlib.sha256(data).hexdigest(), "d", "u")
-    if not ok and "File name too long" in err:
-        pytest.skip("the filesystem's own name limit")
     assert ok, err
 
 

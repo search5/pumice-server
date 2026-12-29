@@ -295,6 +295,7 @@ class SyncWsSession:
         self.device_name: str = ""
         self.user_name: str = ""
         self.token: str = ""
+        self.caller_username: str = ""
 
         # Streaming (binary file-chunk) op state -- exactly one of upload/download/history-
         # download may be active on a connection at a time (see _try_claim_stream). For push_req
@@ -337,6 +338,9 @@ class SyncWsSession:
             self._send_pong()
             return None
 
+        if not self._still_authorized():
+            return None
+
         if op == "push_req":
             # Claimed synchronously (not inside the coroutine below) so a second streaming op
             # is rejected immediately, before any scheduling -- same as every other stream op.
@@ -376,7 +380,7 @@ class SyncWsSession:
             self._send_error(e.code.name, e.details or "")
         except Exception as e:
             logger.error(f"WS op '{op}' failed: {e}")
-            self._send_error("INTERNAL", str(e))
+            self._send_error("INTERNAL", "Internal server error")
         else:
             self._send({"op": response_op, "payload": response_payload})
 
@@ -410,7 +414,7 @@ class SyncWsSession:
             self._send_error(e.code.name, e.details or "")
         except Exception as e:
             logger.error(f"WS stream op '{op}' failed: {e}")
-            self._send_error("INTERNAL", str(e))
+            self._send_error("INTERNAL", "Internal server error")
         else:
             # Explicit terminal signal -- a download_req/history_dl_req batch can silently skip
             # paths that don't exist server-side (DownloadFiles just returns early for those,
@@ -480,11 +484,27 @@ class SyncWsSession:
                 self._send({"op": "push_ack", "payload": {"ok": ok, "needData": True, "error": err}})
         except Exception as e:
             logger.error(f"WS push failed for {rel_path!r}: {e}")
-            self._send_error("INTERNAL", str(e))
+            self._send_error("INTERNAL", "Internal server error")
         finally:
             self._push_data_future = None
             self._send({"op": "stream_end", "payload": {}})
             self._stream_active = False
+
+    def _still_authorized(self) -> bool:
+        """A session is authorized at init, but a connection can stay open for days: a token that was
+        revoked, a deleted account or a removed share must stop working for the next operation, not
+        only for the next connection. Answers an error and ends the session when access is gone."""
+        try:
+            if not self.repository.get_device_token(self.token):
+                code, why = "UNAUTHENTICATED", "This device's token is no longer valid"
+            else:
+                self.repository.resolve_vault_owner(self.caller_username, self.owner_username, self.vault_id)
+                return True
+        except VaultAccessDenied:
+            code, why = StatusCode.PERMISSION_DENIED.name, "No access to this vault any more"
+        self.authenticated = False  # a later op needs a new init, which checks again
+        self._send_error(code, why)
+        return False
 
     def _handle_init(self, payload: dict) -> None:
         token = payload.get("token", "")
@@ -515,6 +535,7 @@ class SyncWsSession:
             return
 
         self.authenticated = True
+        self.caller_username = device["username"]
         self.vault_id = vault_id
         self.device_name = payload.get("deviceName", "")
         self.user_name = payload.get("userName", "")

@@ -1178,7 +1178,7 @@ class SyncServiceServicer:
             return True, ""
         except Exception as e:
             logger.error(f"push finalize failed for {rel_path!r}: {e}", exc_info=True)
-            return False, f"File move failed: {e}"
+            return False, "File move failed; see the server log"
 
     def finalize_deduped_file(self, owner_username: str, vault_id: str, rel_path: str,
                                source_meta: dict, modified_at_ms: int,
