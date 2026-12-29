@@ -22,7 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   stored record when the file on the disk has changed since the last scan. The public login view
   no longer returns the exception text (a database error names its host, user and
   statement) in its 500 body, and a live change that was queued just before a
-  WebSocket closed is dropped instead of logging an error.
+  WebSocket closed is dropped instead of logging an error. Deleting an account now also
+  deletes its device tokens (they used to keep signing in, and would have passed to
+  a later account of the same name); the remaining client-controlled paths and
+  vault ids in the sync service's log lines are quoted too.
 
 - A file name that isn't valid text (an unpaired surrogate, e.g. half an emoji in a
   Windows file name) made `unstorable_reason` raise on MySQL/MariaDB, so the Delta

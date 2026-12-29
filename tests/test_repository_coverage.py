@@ -918,3 +918,15 @@ def test_update_user_profile_changes_name_and_email_only(repo):
     assert user["name"] == "New Name"
     assert user["email"] == "new@example.com"
     assert user["password_hash"] == "hash-a"
+
+
+def test_delete_user_also_removes_that_users_device_tokens_and_only_theirs(repo):
+    repo.create_user("alice", "hash-a")
+    repo.create_user("bob", "hash-b")
+    repo.create_device_token("tok-a", "alice", "PC", 1)
+    repo.create_device_token("tok-b", "bob", "PC", 1)
+
+    repo.delete_user("alice")
+
+    assert repo.get_device_token("tok-a") is None
+    assert repo.get_device_token("tok-b") is not None

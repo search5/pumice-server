@@ -387,7 +387,7 @@ class SyncServiceServicer:
                 except Exception as e:
                     # Not readable right now (permissions, a lock, a network blip): it isn't
                     # gone, so it keeps what was known -- never a tombstone for every device.
-                    logger.warning(f"Error scanning file {full_path}: {e}")
+                    logger.warning(f"Error scanning file {full_path!r}: {e}")
                     known = metadata_files.get(file_rel)
                     if known is not None:
                         current_files[file_rel] = _meta_fields(known)
@@ -648,7 +648,7 @@ class SyncServiceServicer:
             except Exception as e:
                 # Still on disk: no tombstone -- metadata saying "deleted" over a file that's there
                 # would just be undone by the next scan. Refused, so the client gets it back.
-                logger.error(f"Failed to delete file {file_path} on delta: {e}")
+                logger.error(f"Failed to delete file {file_path!r} on delta: {e}")
                 if backup is not None:
                     try:
                         os.remove(backup[4])
@@ -708,7 +708,7 @@ class SyncServiceServicer:
         return meta
 
     async def Delta(self, request, context):
-        logger.info(f"gRPC Delta called: vault_id={request.vault_id}, local_files_count={len(request.local_files)}")
+        logger.info(f"gRPC Delta called: vault_id={request.vault_id!r}, local_files_count={len(request.local_files)}")
         try:
             owner_username = self._verify_vault_access(request.vault_id, context)
             vault_path = self._get_vault_path(owner_username, request.vault_id)
@@ -1317,7 +1317,7 @@ class SyncServiceServicer:
             owner_username = self._verify_vault_access(vault_id, context)
             vault_path = self._get_vault_path(owner_username, vault_id)
         except Exception as e:
-            logger.error(f"DownloadFiles ownership check failed for vault {vault_id}: {e}")
+            logger.error(f"DownloadFiles ownership check failed for vault {vault_id!r}: {e}")
             return
 
         if (any(part.casefold().startswith(FALLBACK_TEMP_PREFIX) for part in rel_path.split("/")[:-1])
@@ -1387,11 +1387,11 @@ class SyncServiceServicer:
             )))
 
     async def GetFileHistory(self, request, context):
-        logger.info(f"gRPC GetFileHistory called: vault_id={request.vault_id}, path={request.path}")
+        logger.info(f"gRPC GetFileHistory called: vault_id={request.vault_id!r}, path={request.path!r}")
         try:
             owner_username = self._verify_vault_access(request.vault_id, context)
             history_rows = self.repository.get_history(owner_username, request.vault_id, request.path)
-            logger.info(f"Found {len(history_rows)} history rows for {request.path}")
+            logger.info(f"Found {len(history_rows)} history rows for {request.path!r}")
             versions = []
             for row in history_rows:
                 versions.append(wire_types.HistoryVersion(
@@ -1406,11 +1406,11 @@ class SyncServiceServicer:
                 ))
             return wire_types.HistoryResponse(versions=versions)
         except Exception as e:
-            logger.error(f"GetFileHistory failed for {request.path}: {e}")
+            logger.error(f"GetFileHistory failed for {request.path!r}: {e}")
             await context.abort(StatusCode.INTERNAL, str(e))
 
     async def DownloadHistoryVersion(self, request, context):
-        logger.info(f"gRPC DownloadHistoryVersion called: vault_id={request.vault_id}, history_id={request.history_id}")
+        logger.info(f"gRPC DownloadHistoryVersion called: vault_id={request.vault_id!r}, history_id={request.history_id}")
         CHUNK_SIZE = 256 * 1024
         try:
             owner_username = self._verify_vault_access(request.vault_id, context)
@@ -1573,7 +1573,7 @@ class SyncServiceServicer:
             except Exception as backup_err:
                 logger.error(f"Failed to record restore version history for {target_path!r}: {backup_err}")
 
-            logger.info(f"Server-side restore completed: vault={request.vault_id}, path={target_path!r}, history_id={request.history_id}")
+            logger.info(f"Server-side restore completed: vault={request.vault_id!r}, path={target_path!r}, history_id={request.history_id}")
             return wire_types.RestoreHistoryResponse(ok=True)
         except Exception as e:
             logger.error(f"RestoreHistoryVersion failed: {e}")
@@ -1624,7 +1624,7 @@ class SyncServiceServicer:
                         def log_leftover(_func, path, exc):
                             if not isinstance(exc, FileNotFoundError):
                                 not_removed.append(path)
-                                logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path!r}: {exc}")
+                                logger.error(f"Purge of {owner_username}/{request.vault_id!r}: could not remove {path!r}: {exc}")
 
                         try:
                             if os.path.exists(vault_path):
@@ -1649,7 +1649,7 @@ class SyncServiceServicer:
                         self._purge_generation[key] = self._purge_generation.get(key, 0) + 1
 
             await vault_slots.run_for_vault(owner_username, request.vault_id, purge_locked)
-            logger.info(f"Vault purged: owner={owner_username}, vault={request.vault_id}")
+            logger.info(f"Vault purged: owner={owner_username}, vault={request.vault_id!r}")
             return wire_types.PurgeResponse(ok=True)
         except Exception as e:
             logger.error(f"PurgeVault failed: {e}")

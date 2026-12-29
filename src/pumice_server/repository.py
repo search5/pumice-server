@@ -1845,6 +1845,9 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
 
     def delete_user(self, username: str) -> None:
         with self._write() as conn:
+            # The account's sign-ins go with it: a token must not outlive its user (nor pass to a later
+            # account created under the same name).
+            conn.execute(delete(self._device_tokens).where(self._device_tokens.c.username == username))
             conn.execute(delete(self._users).where(self._users.c.username == username))
 
     def update_user_password(self, username: str, password_hash: str) -> None:
