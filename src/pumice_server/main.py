@@ -64,6 +64,7 @@ def main():
 
     args = parse_args()
     db_type = args.db_type.lower()
+    os.makedirs(args.data_dir, exist_ok=True)  # the SQLite file lives in it: a first start has no folder yet
     url = build_connection_url(db_type, args.data_dir)
     repository = SqlAlchemyMetadataRepository(url)
     logger.info(f"Using SQLAlchemy metadata repository ({db_type}).")

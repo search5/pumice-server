@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- A first start with SQLite (the default) crashed with `unable to open database
+  file` when the data directory didn't exist yet; the server now creates it
+  before opening the database (also for `--init-schema-only`).
+
 - Publish upload, remove, download, raw and page requests checked that a path
   stayed inside the vault's published folder with a plain prefix comparison, so
   `../vault10/...` from vault `vault1` reached a sibling vault whose folder name
