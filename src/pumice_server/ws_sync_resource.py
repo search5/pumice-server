@@ -281,6 +281,11 @@ _STREAM_HANDLERS: Dict[str, Callable] = {
 }
 
 
+# How long a successful access check holds: a revoked token or a removed share is noticed within
+# this time (also by a device that only pings), and a burst of pushes isn't a burst of queries.
+ACCESS_RECHECK_SECONDS = 15.0
+
+
 class SyncWsSession:
     def __init__(self, repository, servicer, send: SendFn, send_binary: Optional[Callable[[bytes], None]] = None,
                  on_authenticated: Optional[Callable[[str, str], None]] = None,
@@ -298,6 +303,7 @@ class SyncWsSession:
         self.user_name: str = ""
         self.token: str = ""
         self.caller_username: str = ""
+        self._authorized_until = 0.0
 
         # Streaming (binary file-chunk) op state -- exactly one of upload/download/history-
         # download may be active on a connection at a time (see _try_claim_stream). For push_req
@@ -336,11 +342,11 @@ class SyncWsSession:
             self._handle_init(payload)
             return None
 
-        if op == "ping":
-            self._send_pong()
+        if not self._still_authorized():
             return None
 
-        if not self._still_authorized():
+        if op == "ping":
+            self._send_pong()
             return None
 
         if op == "push_req":
@@ -496,14 +502,22 @@ class SyncWsSession:
         """A session is authorized at init, but a connection can stay open for days: a token that was
         revoked, a deleted account or a removed share must stop working for the next operation, not
         only for the next connection. Answers an error and has the connection closed when access is gone."""
+        now = time.monotonic()
+        if now < self._authorized_until:
+            return True  # checked a moment ago: an idle pinging device is still looked at, a push burst isn't re-queried
         try:
             if not self.repository.get_device_token(self.token):
                 code, why = "UNAUTHENTICATED", "This device's token is no longer valid"
             else:
                 self.repository.resolve_vault_owner(self.caller_username, self.owner_username, self.vault_id)
+                self._authorized_until = now + ACCESS_RECHECK_SECONDS
                 return True
         except VaultAccessDenied:
             code, why = StatusCode.PERMISSION_DENIED.name, "No access to this vault any more"
+        except Exception as e:  # the database can't answer right now: this operation fails, the connection stays
+            logger.error(f"WS access re-check failed: {e}")
+            self._send_error("INTERNAL", "Internal server error")
+            return False
         self.authenticated = False
         self._send_error(code, why)
         if self._on_access_lost is not None:

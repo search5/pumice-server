@@ -288,3 +288,29 @@ def test_losing_access_ends_the_connection():
     repo.devices.clear()
     send_envelope(session, "delta_req", {"vaultId": "vault1"})
     assert closed == [True]
+
+
+def test_a_database_error_in_the_access_check_answers_an_error_and_keeps_the_connection():
+    repo = FakeRepository()
+    session, sender = make_session(repo)
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1"})
+    repo.get_device_token = lambda token: (_ for _ in ()).throw(RuntimeError("pool timeout"))
+    send_envelope(session, "delta_req", {"vaultId": "vault1"})  # must not raise
+    assert sender.last["payload"]["code"] == "INTERNAL" and "pool" not in sender.last["payload"]["message"]
+    assert session.authenticated is True
+
+
+def test_a_pinging_device_loses_access_too_and_a_fresh_check_is_not_repeated_per_op():
+    repo = FakeRepository()
+    calls = []
+    real = repo.get_device_token
+    repo.get_device_token = lambda t: (calls.append(t), real(t))[1]
+    session, sender = make_session(repo)
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1"})
+    for _ in range(5):
+        send_envelope(session, "ping")
+    assert len(calls) == 2  # one at init, one for the first op; the other four ride on it
+    session._authorized_until = 0.0  # the hold has run out
+    repo.devices.clear()
+    send_envelope(session, "ping")
+    assert sender.last["payload"]["code"] == "UNAUTHENTICATED"
