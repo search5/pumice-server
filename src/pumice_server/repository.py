@@ -70,15 +70,11 @@ OWNER_BYTES = 4 * OWNER_LENGTH  # 400
 VAULT_ID_BYTES = 4 * VAULT_ID_LENGTH  # 1020
 _MYSQL_BYTES_FOR_LENGTH = {PATH_LENGTH: PATH_BYTES, OWNER_LENGTH: OWNER_BYTES, VAULT_ID_LENGTH: VAULT_ID_BYTES}
 # Other MySQL index members, VARBINARY too so their indexes fit (on other databases they stay as they
-# were): (table, column, characters elsewhere, bytes on MySQL). Not key columns of the sync rules,
-# so not part of the exactness verdict. Plugin and config-entry ids come from plugin manifests and
-# are case-sensitive anyway. (permalink is typed by users and looked up as before -- a VARCHAR
-# with a prefix index instead, see PERMALINK_INDEX_PREFIX.)
-MYSQL_EXTRA_BINARY_COLUMNS = (
-    ("plugin_enablement", "plugin_id", 255, 255),
-    ("plugin_config", "plugin_id", 255, 255),
-    ("plugin_config", "entry_id", 255, 255),
-)
+# were): plugin_enablement.plugin_id, plugin_config.plugin_id and plugin_config.entry_id, each 255
+# bytes (_mysql_binary_type(255, 255) in _define_tables). Not key columns of the sync rules, so not
+# part of the exactness verdict. Plugin and config-entry ids come from plugin manifests and are
+# case-sensitive anyway. (permalink is typed by users and looked up as before -- a VARCHAR with a
+# prefix index instead, see PERMALINK_INDEX_PREFIX.)
 
 
 class Utf8Bytes(TypeDecorator):

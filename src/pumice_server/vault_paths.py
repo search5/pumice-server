@@ -5,7 +5,7 @@ every vault's tree (so no user folder can be mistaken for it, nor it for one), a
 filesystem in the usual layout -- a file there lands in a vault with one atomic os.replace. Owner
 names can't be that folder's name (see is_reserved_owner_name). When a destination folder is on
 another device (a mounted subfolder), the temp file goes into a fresh marked folder inside it
-instead (fallback_temp_dir), removed again right after (release_temp_path). Only marked folders are
+instead (_fallback_temp_path), removed again right after (release_temp_path). Only marked folders are
 reserved: skipped (and swept) by the scan, refused as write targets. Leftovers in SHARED_TEMP_DIR
 are swept by temp_gc.clean_temp_files.
 """

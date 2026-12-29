@@ -112,7 +112,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `options.json` keep a damaged file aside as `<name>.corrupt-<ms>` and start
   from an empty one, so the owner can set the passwords again through the API (a
   password deletion on a damaged file answers 500, as the list does, so it can't
-  silently empty the list). Note that the default renderer does not check site
+  silently empty the list). Note that the server does not check site
   passwords when it serves a page: `passwords.json` is only stored and listed
   (the same as before this release).
 - A path that isn't text, contains a NUL or a lone surrogate or a name too long
@@ -136,8 +136,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   if one doesn't, refuses to start (`SchemaUpgradeRequired`) and names the
   columns. Upgrade by a one-time backup and reload: create the new schema in an
   empty database with `server --init-schema-only` (it seeds nothing), load the
-  data, then start as usual (see the README). The automatic upgrade of an
-  existing MySQL/MariaDB database and the degraded start mode were removed.
+  data, then start as usual (see the README).
 - Paths compare exactly on every database, and MySQL/MariaDB store key and path
   columns as `VARBINARY`. A conditional delete in the sync service (a delete
   applies only to the version the client saw) and a backup before every delete

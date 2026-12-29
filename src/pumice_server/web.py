@@ -676,7 +676,8 @@ def get_publish_meta_dir(data_dir: str, owner_username: str, vault_id: str) -> s
     return d
 
 # Files a damaged copy of which is not read as empty (the list and a deletion answer 500 until the
-# owner sets a password again). Nothing on this branch checks them when a page is served.
+# owner sets a password again). Nothing checks them when a page is served (site passwords are
+# only stored and listed).
 _ACCESS_CONTROL_FILES = frozenset({"passwords.json"})
 _LISTS_OF_OBJECTS = frozenset({"passwords.json", "shares.json"})  # every reader calls .get() on each item
 
