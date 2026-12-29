@@ -178,6 +178,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **A note changed by an MCP tool is pushed live.** `write_note`, `delete_note` and
+  `rename_note` now call the same `ChangeNotifier` the sync service uses once the change is
+  saved (a rename sends the old path's deletion, then the new path), so devices connected to
+  the vault see it at once instead of at their next sync. A failing notification is logged and
+  never changes the tool's result. Spec: `docs/specs/mcp-live-change-notify.md`.
 - **A note's version history is kept in the database.** The bytes of each history version
   of a note (`.md`) are a row of the new `history_contents` table (created at startup,
   nothing existing is altered); `file_history.backup_file_path` of such a row is

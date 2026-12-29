@@ -14,6 +14,7 @@ what repository.py itself already guards.
 
 import base64
 import hashlib
+import logging
 import os
 import time
 from typing import Callable, Optional
@@ -23,6 +24,20 @@ from .config_merge import is_server_merged_path
 from .history_store import read_backup
 from .vault_paths import resolve_vault_dir, safe_rel_path, unstorable_reason
 from .e2ee import DecryptionError, decrypt, derive_key, encrypt
+
+logger = logging.getLogger(__name__)
+
+
+def _notify_change(notify, owner_username: str, vault_id: str, meta: dict) -> None:
+    """Tells the vault's connected devices about a change that is already saved (docs/specs/
+    mcp-live-change-notify.md). A failure is logged and swallowed: the change is stored, and a
+    device that misses the push gets it at its next sync."""
+    if notify is None:
+        return
+    try:
+        notify(owner_username, vault_id, meta)
+    except Exception as e:
+        logger.error(f"MCP: live change notification for {meta.get('path')!r} failed: {e}")
 
 
 class ToolError(Exception):
@@ -366,7 +381,7 @@ def _encode_note(repository, owner_username: str, vault_id: str, content: str,
 
 
 def _store_note(repository, owner_username: str, vault_id: str, path: str, raw: bytes, encrypted: bool,
-                write_file: Callable[[str, str, str, bytes], dict]) -> dict:
+                write_file: Callable[[str, str, str, bytes], dict], notify=None) -> dict:
     write_result = write_file(owner_username, vault_id, path, raw)
     content_hash = hashlib.sha256(raw).hexdigest()
 
@@ -381,6 +396,7 @@ def _store_note(repository, owner_username: str, vault_id: str, path: str, raw: 
     with repository.batch() as batch:
         batch.save_one(owner_username, vault_id, path, meta)
         batch.record_change(owner_username, vault_id, path, meta)
+    _notify_change(notify, owner_username, vault_id, meta)
     if write_result.get("backup_content") is not None:  # none for a file with no history (see the writer)
         repository.add_history(
             owner_username=owner_username,
@@ -404,6 +420,7 @@ def _delete_note_unlocked(
     vault_id: str,
     path: str,
     delete_file: Callable[[str, str, str], dict],
+    notify=None,
 ) -> dict:
     """Soft-deletes a note -- mirrors service.py's own _delete_on_server exactly: a history entry
     backing up the last version (if the file still exists on disk), then a separate tombstone
@@ -460,6 +477,7 @@ def _delete_note_unlocked(
     with repository.batch() as batch:  # together (all or nothing)
         batch.save_one(owner_username, vault_id, path, tombstone_meta)
         batch.record_change(owner_username, vault_id, path, tombstone_meta)
+    _notify_change(notify, owner_username, vault_id, tombstone_meta)
 
     return {"path": path, "deleted": True}
 
@@ -471,6 +489,7 @@ def _rename_note_unlocked(
     old_path: str,
     new_path: str,
     move_file: Callable[[str, str, str, str], dict],
+    notify=None,
 ) -> dict:
     """Moves/renames a note. repository.migrate_history_on_rename() relabels the metadata row and
     every history row from old_path to new_path in place (not a tombstone-then-recreate), so
@@ -506,13 +525,17 @@ def _rename_note_unlocked(
         # (Path keys compare exactly in the database, so the old spelling is its own row.)
         batch.save_one(owner_username, vault_id, old_path, old_tombstone)
         batch.record_change(owner_username, vault_id, old_path, old_tombstone)
-        batch.record_change(owner_username, vault_id, new_path, {
+        new_meta = {
             "path": new_path,
             "modified_at_ms": old_meta["modified_at_ms"],
             "size_bytes": old_meta["size_bytes"],
             "content_hash": old_meta["content_hash"],
             "is_deleted": False,
-        })
+        }
+        batch.record_change(owner_username, vault_id, new_path, new_meta)
+    # The same two changes the journal got, in the same order.
+    _notify_change(notify, owner_username, vault_id, old_tombstone)
+    _notify_change(notify, owner_username, vault_id, new_meta)
 
     backup_content = move_result.get("backup_content")
     if backup_content is not None:
@@ -554,7 +577,7 @@ def _checked_path(path: str) -> str:
 # delete's check and its remove.
 def write_note(repository, owner_username: str, vault_id: str, path: str, content: str,
                read_file: Callable[[str, str, str], bytes], write_file: Callable[[str, str, str, bytes], dict],
-               e2ee_password: Optional[str] = None, sample_size: int = 3) -> dict:
+               e2ee_password: Optional[str] = None, sample_size: int = 3, notify=None) -> dict:
     """Creates or overwrites a note's current content. Unlike the read tools, a write can't afford
     to guess wrong and let the caller retry -- a plaintext write into an E2EE vault immediately
     syncs out and corrupts that file for every other device. So: if e2ee_password is given, it's
@@ -568,7 +591,7 @@ def write_note(repository, owner_username: str, vault_id: str, path: str, conten
     repository.save_one/add_history so this shows up exactly like any other synced version --
     visible to list_files/get_recent_notes and any other device's next sync."""
     prepared = prepare_note_write(repository, owner_username, vault_id, path, content, read_file, e2ee_password, sample_size)
-    return store_prepared_note(repository, owner_username, vault_id, prepared, write_file)
+    return store_prepared_note(repository, owner_username, vault_id, prepared, write_file, notify)
 
 
 def prepare_note_write(repository, owner_username: str, vault_id: str, path: str, content: str,
@@ -583,10 +606,11 @@ def prepare_note_write(repository, owner_username: str, vault_id: str, path: str
 
 
 def store_prepared_note(repository, owner_username: str, vault_id: str, prepared: dict,
-                        write_file: Callable[[str, str, str, bytes], dict]) -> dict:
+                        write_file: Callable[[str, str, str, bytes], dict], notify=None) -> dict:
     """write_note's second phase: the write, under the path's lock."""
     with path_locks.path_lock(owner_username, vault_id, prepared["path"]):
-        return _store_note(repository, owner_username, vault_id, prepared["path"], prepared["raw"], prepared["encrypted"], write_file)
+        return _store_note(repository, owner_username, vault_id, prepared["path"], prepared["raw"], prepared["encrypted"],
+                           write_file, notify)
 
 
 def delete_note(repository, owner_username: str, vault_id: str, path: str, *args, **kwargs) -> dict:

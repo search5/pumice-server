@@ -330,6 +330,9 @@ authorization_code 교환, refresh token은 없음 — 디바이스 토큰 자�
 - `rename_note` — 노트 이동/이름변경, 내용과 버전 히스토리 보존; 이미 존재하는 활성 노트를
   덮어쓰려 하면 거부.
 
+`write_note`, `delete_note`, `rename_note`로 바뀐 노트는 동기화 클라이언트가 바꾼 것과 같은 방식으로
+그 vault에 연결된 기기들에 바로 전달됩니다.
+
 전체 인자 스키마는 표준 MCP `tools/list` 호출로 제공됩니다 — 실제 코드와 어긋나는 걸 막기 위해
 여기서는 더 자세히 중복 기술하지 않습니다.
 

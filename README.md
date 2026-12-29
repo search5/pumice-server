@@ -333,6 +333,9 @@ server.
 - `rename_note` — move/rename a note, preserving content and version history; refuses to
   overwrite an existing active note.
 
+A note changed by `write_note`, `delete_note` or `rename_note` is pushed live to the vault's
+connected devices, the same way a change made by a sync client is.
+
 Full argument schemas are served via the standard MCP `tools/list` call — this list is intentionally
 not duplicated in more detail here to avoid drifting out of sync with the actual code.
 

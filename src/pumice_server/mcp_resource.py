@@ -86,10 +86,13 @@ def _uses_vault_slots(tool_name: str, arguments: dict) -> bool:
 class McpResource(Resource):
     isLeaf = True
 
-    def __init__(self, repository, data_dir, reactor=None):
+    def __init__(self, repository, data_dir, reactor=None, change_notifier=None):
         super().__init__()
         self._repository = repository
         self._data_dir = data_dir
+        # The same ChangeNotifier the sync service uses: a note changed by a tool is pushed live to
+        # the vault's connected devices (docs/specs/mcp-live-change-notify.md). None: not pushed.
+        self._notify_change = change_notifier.notify_change if change_notifier is not None else None
         self._pads = getattr(repository, "pads_key_spaces", False) is True  # as service._get_vault_path
         self._sessions: Dict[str, _McpSession] = {}
 
@@ -242,16 +245,19 @@ class McpResource(Resource):
                 dispatch_tool_call, repository, owner_username, name, arguments,
                 read_vault_file=self._read_vault_file, write_vault_file=self._write_vault_file,
                 delete_vault_file=self._delete_vault_file, move_vault_file=self._move_vault_file,
+                notify_change=self._notify_change,
             )
         vault_id = args["vault_id"]
         if name == "write_note":
             prepared = await asyncio.to_thread(prepare_write_note, repository, owner_username, args, self._read_vault_file)
             return await vault_slots.run_for_vault(owner_username, vault_id, mcp_tools.store_prepared_note,
-                                                   repository, owner_username, vault_id, prepared, self._write_vault_file)
+                                                   repository, owner_username, vault_id, prepared, self._write_vault_file,
+                                                   self._notify_change)
         return await vault_slots.run_for_vault(
             owner_username, vault_id, dispatch_tool_call, repository, owner_username, name, arguments,
             read_vault_file=self._read_vault_file, write_vault_file=self._write_vault_file,
             delete_vault_file=self._delete_vault_file, move_vault_file=self._move_vault_file,
+            notify_change=self._notify_change,
         )
 
     def _read_vault_file(self, owner_username: str, vault_id: str, path: str) -> bytes:

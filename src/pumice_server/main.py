@@ -118,7 +118,7 @@ def main():
 
         change_notifier = ChangeNotifier(dispatch=reactor.callFromThread)
         servicer = SyncServiceServicer(data_dir=args.data_dir, repository=repository, change_notifier=change_notifier)
-        mcp_resource = McpResource(repository, args.data_dir)
+        mcp_resource = McpResource(repository, args.data_dir, change_notifier=change_notifier)
         ws_resource = make_ws_sync_resource(repository, servicer, change_notifier)
 
         root_resource = RootResource(pyramid_resource, mcp_resource, ws_resource)

@@ -203,6 +203,7 @@ def dispatch_tool_call(
     write_vault_file: Optional[Callable[[str, str, str, bytes], dict]] = None,
     delete_vault_file: Optional[Callable[[str, str, str], dict]] = None,
     move_vault_file: Optional[Callable[[str, str, str, str], dict]] = None,
+    notify_change: Optional[Callable[[str, str, dict], None]] = None,
 ) -> dict:
     arguments = arguments or {}
 
@@ -287,6 +288,7 @@ def dispatch_tool_call(
             read_file=read_vault_file,
             write_file=write_vault_file,
             e2ee_password=e2ee_password,
+            notify=notify_change,
         )
 
     if tool_name == "delete_note":
@@ -294,7 +296,8 @@ def dispatch_tool_call(
         path = _require_str(arguments, "path")
         if delete_vault_file is None:
             raise ToolError("delete_note is not available: no vault file deleter was configured")
-        return mcp_tools.delete_note(repository, owner_username, vault_id, path, delete_file=delete_vault_file)
+        return mcp_tools.delete_note(repository, owner_username, vault_id, path, delete_file=delete_vault_file,
+                                     notify=notify_change)
 
     if tool_name == "rename_note":
         vault_id = _require_vault_id(arguments)
@@ -303,7 +306,8 @@ def dispatch_tool_call(
         if move_vault_file is None:
             raise ToolError("rename_note is not available: no vault file mover was configured")
         return mcp_tools.rename_note(
-            repository, owner_username, vault_id, old_path, new_path, move_file=move_vault_file
+            repository, owner_username, vault_id, old_path, new_path, move_file=move_vault_file,
+            notify=notify_change,
         )
 
     raise ToolError(f"Unknown tool: {tool_name}")
