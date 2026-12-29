@@ -2858,3 +2858,31 @@ def test_the_owners_list_resolves_the_base_once(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(web.publish_paths, "link_free_base", lambda base: calls.append(base) or real(base))
     listing = web.publish_list_view(FakeRequest(repo, tmp_path, owner="alice", vault_id="vault1"))
     assert [f["path"] for f in listing["files"]] == ["a.md", "b.md", "c.md"] and len(calls) == 1
+
+
+def test_two_share_invites_at_once_are_both_kept(repo, tmp_path):
+    import threading
+    folder = tmp_path / "publish_meta" / "alice" / "vault1"
+    real_save = web.save_publish_meta
+    barrier = threading.Barrier(2, timeout=0.5)
+
+    def slow_save(data_dir, owner, vault, name, data):
+        try:
+            barrier.wait()  # both would have read the same (empty) list by now, if nothing serialized them
+        except threading.BrokenBarrierError:
+            pass
+        return real_save(data_dir, owner, vault, name, data)
+
+    results = []
+
+    def invite(email):
+        results.append(web.publish_share_invite_view(FakeRequest(repo, tmp_path, owner="alice", vault_id="vault1", json_body={"email": email})))
+
+    web.save_publish_meta, original = slow_save, web.save_publish_meta
+    try:
+        threads = [threading.Thread(target=invite, args=(e,)) for e in ("a@example.com", "b@example.com")]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+    finally:
+        web.save_publish_meta = original
+    assert sorted(s["email"] for s in json.loads((folder / "shares.json").read_text())) == ["a@example.com", "b@example.com"]

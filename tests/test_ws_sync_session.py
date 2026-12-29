@@ -245,3 +245,10 @@ def test_init_with_a_share_for_a_different_vault_id_is_still_rejected():
 
     assert session.authenticated is False
     assert sender.last["payload"]["code"] == "PERMISSION_DENIED"
+
+
+@pytest.mark.parametrize("raw", ['[1, 2]', '"text"', '{"op": "delta_req", "payload": [1]}', '{"op": "init", "payload": "x"}'])
+def test_a_message_or_payload_that_isnt_a_json_object_gets_an_error_frame(raw):
+    session, sender = make_session()
+    session.handle_text_message(raw)  # must not raise out of the protocol callback
+    assert sender.last["op"] == "error" and sender.last["payload"]["code"] == "INVALID_ARGUMENT"

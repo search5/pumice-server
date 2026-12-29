@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Two share invites (or two password or option changes) for one vault sent at the
+  same moment could lose one of them: the views that change `shares.json`,
+  `passwords.json`, `options.json` and `site.json` now take a per-vault lock around
+  their read-modify-write. A WebSocket message (or its payload) that isn't a JSON
+  object now gets an `INVALID_ARGUMENT` error frame instead of an exception out of
+  the protocol callback. Paths in the sync service's log lines are quoted, so a
+  file name with a line break can't forge log lines.
+
 - A file name that isn't valid text (an unpaired surrogate, e.g. half an emoji in a
   Windows file name) made `unstorable_reason` raise on MySQL/MariaDB, so the Delta
   RPC failed every cycle and the vault's sync stayed stuck. Such a path is now

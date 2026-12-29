@@ -2353,9 +2353,10 @@ def publish_options_view(request):
         data_dir = request.registry.settings.get("data_dir")
         incoming = request.json_body.get("options")
         if isinstance(incoming, dict):
-            current = load_publish_meta_for_update(data_dir, owner, vault_id, "options.json", {})
-            current.update({k: v for k, v in incoming.items() if k in _SITE_OPTIONS_DEFAULTS})
-            save_publish_meta(data_dir, owner, vault_id, "options.json", current)
+            with _metadata_cache_lock(owner, vault_id):  # two saves at once would lose one's changes
+                current = load_publish_meta_for_update(data_dir, owner, vault_id, "options.json", {})
+                current.update({k: v for k, v in incoming.items() if k in _SITE_OPTIONS_DEFAULTS})
+                save_publish_meta(data_dir, owner, vault_id, "options.json", current)
         return {"options": _load_site_options(data_dir, owner, vault_id)}
     except Exception as e:
         logger.error(f"HTTP publish_options failed: {e}")
@@ -2371,10 +2372,11 @@ def publish_slug_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         owner = request.context.owner
-        site = load_publish_meta_for_update(data_dir, owner, vault_id, "site.json", {})
-        site["slug"] = slug
-        site["host"] = host
-        save_publish_meta(data_dir, owner, vault_id, "site.json", site)
+        with _metadata_cache_lock(owner, vault_id):
+            site = load_publish_meta_for_update(data_dir, owner, vault_id, "site.json", {})
+            site["slug"] = slug
+            site["host"] = host
+            save_publish_meta(data_dir, owner, vault_id, "site.json", site)
         return {"ok": True}
     except Exception as e:
         logger.error(f"HTTP publish_slug failed: {e}")
@@ -2394,23 +2396,24 @@ def publish_password_view(request):
         # A damaged file is a 500 for the list and for a deletion (a deletion that started from an empty
         # list would silently drop every password and hide the damage); adding a password keeps the
         # damaged file aside and starts a list with that password in it.
-        if name and pw and not del_name:
-            passwords = load_publish_meta_for_update(data_dir, owner, vault_id, "passwords.json", [])
-        else:
-            passwords = load_publish_meta(data_dir, owner, vault_id, "passwords.json", [])
+        with _metadata_cache_lock(owner, vault_id):  # a change is read-modify-write: two at once would lose one
+            if name and pw and not del_name:
+                passwords = load_publish_meta_for_update(data_dir, owner, vault_id, "passwords.json", [])
+            else:
+                passwords = load_publish_meta(data_dir, owner, vault_id, "passwords.json", [])
 
-        if del_name:
-            passwords = [p for p in passwords if p.get("name") != del_name]
-            save_publish_meta(data_dir, owner, vault_id, "passwords.json", passwords)
-            return {"ok": True}
-        elif name and pw:
-            passwords = [p for p in passwords if p.get("name") != name]
-            passwords.append({"name": name, "pw": pw})
-            save_publish_meta(data_dir, owner, vault_id, "passwords.json", passwords)
-            return {"ok": True}
-        else:
-            # GET: return list without pw values
-            return {"pass": [{"name": p["name"]} for p in passwords]}
+            if del_name:
+                passwords = [p for p in passwords if p.get("name") != del_name]
+                save_publish_meta(data_dir, owner, vault_id, "passwords.json", passwords)
+                return {"ok": True}
+            elif name and pw:
+                passwords = [p for p in passwords if p.get("name") != name]
+                passwords.append({"name": name, "pw": pw})
+                save_publish_meta(data_dir, owner, vault_id, "passwords.json", passwords)
+                return {"ok": True}
+            else:
+                # GET: return list without pw values
+                return {"pass": [{"name": p["name"]} for p in passwords]}
     except Exception as e:
         logger.error(f"HTTP publish_password failed: {e}")
         return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
@@ -2443,7 +2446,6 @@ def publish_share_invite_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         owner = request.context.owner
-        shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
         new_share = {
             "uid": str(uuid.uuid4()),
             "email": email,
@@ -2451,8 +2453,10 @@ def publish_share_invite_view(request):
             "accepted": False,
             "invite_code": str(uuid.uuid4()),
         }
-        shares.append(new_share)
-        save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
+        with _metadata_cache_lock(owner, vault_id):  # two invites at once must both be kept
+            shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
+            shares.append(new_share)
+            save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
         return {"ok": True}
     except Exception as e:
         logger.error(f"HTTP publish_share_invite failed: {e}")
@@ -2469,9 +2473,10 @@ def publish_share_remove_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         owner = request.context.owner
-        shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
-        shares = [s for s in shares if s.get("uid") != share_uid]
-        save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
+        with _metadata_cache_lock(owner, vault_id):
+            shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
+            shares = [s for s in shares if s.get("uid") != share_uid]
+            save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
         return {"ok": True}
     except Exception as e:
         logger.error(f"HTTP publish_share_remove failed: {e}")

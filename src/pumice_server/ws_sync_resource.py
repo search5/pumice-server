@@ -317,8 +317,14 @@ class SyncWsSession:
             self._send_error("INVALID_JSON", "Malformed JSON message")
             return None
 
+        if not isinstance(envelope, dict):
+            self._send_error("INVALID_ARGUMENT", "A message must be a JSON object")
+            return None
         op = envelope.get("op")
         payload = envelope.get("payload") or {}
+        if not isinstance(payload, dict):
+            self._send_error("INVALID_ARGUMENT", "payload must be a JSON object")
+            return None
 
         if not self.authenticated:
             if op != "init":
@@ -473,7 +479,7 @@ class SyncWsSession:
                 )
                 self._send({"op": "push_ack", "payload": {"ok": ok, "needData": True, "error": err}})
         except Exception as e:
-            logger.error(f"WS push failed for {rel_path}: {e}")
+            logger.error(f"WS push failed for {rel_path!r}: {e}")
             self._send_error("INTERNAL", str(e))
         finally:
             self._push_data_future = None

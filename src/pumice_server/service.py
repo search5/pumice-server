@@ -383,7 +383,7 @@ class SyncServiceServicer:
                             # writer recorded the path meanwhile.
                             first_scan.append((file_rel, mtime_ms, size, content_hash, backup_file_path))
                         except Exception as backup_err:
-                            logger.error(f"First Scan: Failed to create backup version for {file_rel}: {backup_err}")
+                            logger.error(f"First Scan: Failed to create backup version for {file_rel!r}: {backup_err}")
                 except Exception as e:
                     # Not readable right now (permissions, a lock, a network blip): it isn't
                     # gone, so it keeps what was known -- never a tombstone for every device.
@@ -460,7 +460,7 @@ class SyncServiceServicer:
                     device_name="Server Scan",
                     user_name="System"
                 )
-                logger.info(f"First Scan: Backup version created for {file_rel} -> {backup_file_path}")
+                logger.info(f"First Scan: Backup version created for {file_rel!r} -> {backup_file_path}")
 
     def _merge_and_save(self, owner_username: str, vault_id: str, metadata_files: dict, current_files: dict,
                         recorded: Optional[list]) -> dict:
@@ -579,7 +579,7 @@ class SyncServiceServicer:
         except OSError as e:
             # Can't tell (permissions, a network-mount blip): not deleted -- never a tombstone
             # without the check and the backup.
-            logger.warning(f"Delete of {path}: could not stat the file ({e}); not deleted")
+            logger.warning(f"Delete of {path!r}: could not stat the file ({e}); not deleted")
             return {"refused": True, "current": old_meta}
         # A conditional delete: only the version that was checked. Anything written since (another
         # device's upload) is left alone -- the refusal carries that version's metadata so the
@@ -599,7 +599,7 @@ class SyncServiceServicer:
             except OSError as e:
                 # Can't verify it -> not deleted (reported to the client as a conflict, so its copy
                 # comes back rather than the delete being silently lost).
-                logger.warning(f"Conditional delete of {path}: could not re-read the file to verify it ({e}); not deleted")
+                logger.warning(f"Conditional delete of {path!r}: could not re-read the file to verify it ({e}); not deleted")
                 return {"refused": True, "current": old_meta}
             if current_hash != expected_hash:
                 try:
@@ -638,7 +638,7 @@ class SyncServiceServicer:
             except Exception as backup_err:
                 # Without its backup the delete would leave no copy anywhere: refused, so the
                 # client gets the file back (and can delete it again once the backup works).
-                logger.error(f"Failed to create backup before deletion of {path}, delete refused: {backup_err}")
+                logger.error(f"Failed to create backup before deletion of {path!r}, delete refused: {backup_err}")
                 # (A copy cut short was removed by _backup_file itself; a name already taken is
                 # another version's backup -- left alone.)
                 return {"refused": True, "current": old_meta}
@@ -672,7 +672,7 @@ class SyncServiceServicer:
                             device_name=device_name,
                             user_name=user_name
                         )
-                        logger.info(f"Backup version created before deletion for {path} -> {backup_file_path}")
+                        logger.info(f"Backup version created before deletion for {path!r} -> {backup_file_path}")
                         # Record the deletion itself as its own marker in history (same role as
                         # core Sync's "file deleted" entry)
                         batch.add_history(
@@ -690,7 +690,7 @@ class SyncServiceServicer:
                 except Exception as history_err:
                     # The file is already gone: its backup is the only copy left. Kept, and named
                     # here, so it can be recovered by hand.
-                    logger.error(f"Failed to record the deletion of {path} in history: {history_err}; "
+                    logger.error(f"Failed to record the deletion of {path!r} in history: {history_err}; "
                                  f"its last version is kept at {backup_file_path}")
 
         # Record the server metadata as deleted too
@@ -1022,7 +1022,7 @@ class SyncServiceServicer:
                 if os.path.getmtime(old) < cutoff:
                     os.remove(old)
         except Exception as e:
-            logger.error(f"Failed to save merge base for {rel_path}: {e}")
+            logger.error(f"Failed to save merge base for {rel_path!r}: {e}")
 
     def _load_merge_base(self, owner_username: str, vault_id: str, rel_path: str,
                          base_hash: str) -> Optional[bytes]:
@@ -1157,7 +1157,7 @@ class SyncServiceServicer:
                     backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
                     _backup_file(current_file_path, backup_file_path)
                 except Exception as backup_err:
-                    logger.error(f"Failed to create backup version for {rel_path}: {backup_err}")
+                    logger.error(f"Failed to create backup version for {rel_path!r}: {backup_err}")
                     backup_file_path = None
 
             # A failed batch keeps the backup: the commit may have gone through (a connection
@@ -1177,7 +1177,7 @@ class SyncServiceServicer:
 
             return True, ""
         except Exception as e:
-            logger.error(f"push finalize failed for {rel_path}: {e}", exc_info=True)
+            logger.error(f"push finalize failed for {rel_path!r}: {e}", exc_info=True)
             return False, f"File move failed: {e}"
 
     def finalize_deduped_file(self, owner_username: str, vault_id: str, rel_path: str,
@@ -1257,7 +1257,7 @@ class SyncServiceServicer:
                 backup_file_path = os.path.join(backup_dir, f"{timestamp}_{secrets.token_hex(4)}.bak")
                 _backup_file(dest_path, backup_file_path)
             except Exception as backup_err:
-                logger.error(f"Failed to create backup version for deduped {rel_path}: {backup_err}")
+                logger.error(f"Failed to create backup version for deduped {rel_path!r}: {backup_err}")
                 backup_file_path = None
 
         # A failed batch keeps the backup: the commit may have gone through (a connection
@@ -1298,7 +1298,7 @@ class SyncServiceServicer:
                     # a per-file ack, a whole-stream failure left every file in the batch
                     # (thousands, for a first sync) unaccounted for and therefore re-requested
                     # identically, and failing identically, on every retry.
-                    logger.error(f"Failed to stream {rel_path} for download: {e}")
+                    logger.error(f"Failed to stream {rel_path!r} for download: {e}")
 
         tasks = []
         vault_id = request.vault_id
@@ -1569,11 +1569,11 @@ class SyncServiceServicer:
                     device_name=device_name,
                     user_name=user_name
                 )
-                logger.info(f"Restore version history added for {target_path} referencing {backup_file_path}")
+                logger.info(f"Restore version history added for {target_path!r} referencing {backup_file_path}")
             except Exception as backup_err:
-                logger.error(f"Failed to record restore version history for {target_path}: {backup_err}")
+                logger.error(f"Failed to record restore version history for {target_path!r}: {backup_err}")
 
-            logger.info(f"Server-side restore completed: vault={request.vault_id}, path={target_path}, history_id={request.history_id}")
+            logger.info(f"Server-side restore completed: vault={request.vault_id}, path={target_path!r}, history_id={request.history_id}")
             return wire_types.RestoreHistoryResponse(ok=True)
         except Exception as e:
             logger.error(f"RestoreHistoryVersion failed: {e}")
@@ -1617,14 +1617,14 @@ class SyncServiceServicer:
                                 if os.path.exists(backup_path):
                                     os.remove(backup_path)
                             except Exception as backup_err:
-                                logger.error(f"Failed to remove history backup {backup_path} during purge: {backup_err}")
+                                logger.error(f"Failed to remove history backup {backup_path!r} during purge: {backup_err}")
 
                         not_removed = []
 
                         def log_leftover(_func, path, exc):
                             if not isinstance(exc, FileNotFoundError):
                                 not_removed.append(path)
-                                logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path}: {exc}")
+                                logger.error(f"Purge of {owner_username}/{request.vault_id}: could not remove {path!r}: {exc}")
 
                         try:
                             if os.path.exists(vault_path):
