@@ -426,7 +426,7 @@ class SyncWsSession:
         """PR6 of #14_옵시디언싱크_정렬_구현계획.md: one push_req end to end. Content-addressed
         dedup (mirrors real Obsidian Sync's own `push` op, confirmed via obsidian.asar analysis)
         -- if the declared contentHash already matches a live file elsewhere in this vault, the
-        server hard-links/copies it onto the new path and skips the byte transfer entirely
+        server copies it onto the new path and skips the byte transfer entirely
         (push_ack with needData=false, no push_res, no binary frame). Otherwise push_res tells
         the client to send exactly one raw binary frame with the whole file, which
         finalize_pushed_file() verifies and writes."""

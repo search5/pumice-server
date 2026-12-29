@@ -339,7 +339,7 @@ class SyncServiceServicer:
                         continue
                     if not _storable_path(self.repository, file_rel):
                         logger.warning(f"Skipping {file_rel!r}: this database can't store the path "
-                                       f"(a trailing space it can't tell apart, or too long)")
+                                       f"({unstorable_reason(self.repository, file_rel)})")
                         # Still there: what's known of it is kept -- never a tombstone for every device.
                         known = metadata_files.get(file_rel)
                         if known is not None:
