@@ -272,8 +272,12 @@ def test_a_revoked_token_or_removed_share_stops_an_open_session_at_its_next_op()
     send_envelope(session, "delta_req", {"vaultId": "vault1"})
     assert sender.last["payload"]["code"] == "PERMISSION_DENIED" and session.authenticated is False
 
-    repo.shares[("owner", "vault1", "alice")] = False
-    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1", "vaultOwner": "owner"})
+    sent_before = len(sender.sent)
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1"})  # the closing socket takes nothing more
+    assert len(sender.sent) == sent_before and session.authenticated is False
+
+    session, sender = make_session(repo)  # a new connection
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1"})
     repo.devices.clear()  # the admin deletes the account (its tokens go)
     send_envelope(session, "delta_req", {"vaultId": "vault1"})
     assert sender.last["payload"]["code"] == "UNAUTHENTICATED" and session.authenticated is False
@@ -314,3 +318,15 @@ def test_a_pinging_device_loses_access_too_and_a_fresh_check_is_not_repeated_per
     repo.devices.clear()
     send_envelope(session, "ping")
     assert sender.last["payload"]["code"] == "UNAUTHENTICATED"
+
+
+def test_a_null_vault_id_on_push_req_means_this_sessions_vault():
+    session, sender = make_session()
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1"})
+    import asyncio
+    coro = session.handle_text_message(json.dumps({"op": "push_req", "payload": {"vaultId": None, "path": "a.md", "size": 1, "contentHash": "h", "mtime": 1}}))
+    try:
+        asyncio.run(coro)
+    except Exception:
+        pass  # the fake servicer can't finish a push; only the vault check matters here
+    assert "another vault" not in json.dumps(sender.sent)

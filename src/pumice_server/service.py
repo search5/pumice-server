@@ -22,6 +22,20 @@ from .status_codes import StatusCode
 
 logger = logging.getLogger(__name__)
 
+_UNSTORABLE_WARNED: set = set()
+
+
+def _warn_once_unstorable(owner_username: str, vault_id: str, rel_path: str, reason) -> None:
+    """The scan runs on every sync of every device: a file the database can't store is logged the
+    first time (per path and vault, until the server restarts), not once per cycle."""
+    key = (owner_username, vault_id, rel_path)
+    if key in _UNSTORABLE_WARNED:
+        return
+    if len(_UNSTORABLE_WARNED) >= 10000:
+        _UNSTORABLE_WARNED.clear()
+    _UNSTORABLE_WARNED.add(key)
+    logger.warning(f"Skipping {rel_path!r}: this database can't store the path ({reason})")
+
 def calculate_sha256(filepath: str) -> str:
     h = hashlib.sha256()
     with open(filepath, 'rb') as f:
@@ -338,8 +352,8 @@ class SyncServiceServicer:
                         file.startswith("._")):
                         continue
                     if not _storable_path(self.repository, file_rel):
-                        logger.warning(f"Skipping {file_rel!r}: this database can't store the path "
-                                       f"({unstorable_reason(self.repository, file_rel)})")
+                        _warn_once_unstorable(owner_username, vault_id, file_rel,
+                                              unstorable_reason(self.repository, file_rel))
                         # Still there: what's known of it is kept -- never a tombstone for every device.
                         known = metadata_files.get(file_rel)
                         if known is not None:

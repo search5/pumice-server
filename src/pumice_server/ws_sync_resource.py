@@ -304,6 +304,7 @@ class SyncWsSession:
         self.token: str = ""
         self.caller_username: str = ""
         self._authorized_until = 0.0
+        self._access_lost = False
 
         # Streaming (binary file-chunk) op state -- exactly one of upload/download/history-
         # download may be active on a connection at a time (see _try_claim_stream). For push_req
@@ -335,6 +336,8 @@ class SyncWsSession:
             self._send_error("INVALID_ARGUMENT", "payload must be a JSON object")
             return None
 
+        if self._access_lost:
+            return None
         if not self.authenticated:
             if op != "init":
                 self._send_error("UNAUTHENTICATED", "Must send init first")
@@ -448,7 +451,7 @@ class SyncWsSession:
         (push_ack with needData=false, no push_res, no binary frame). Otherwise push_res tells
         the client to send exactly one raw binary frame with the whole file, which
         finalize_pushed_file() verifies and writes."""
-        vault_id = payload.get("vaultId", self.vault_id or "")
+        vault_id = payload.get("vaultId") or self.vault_id or ""
         rel_path = _str_or_empty(payload.get("path"))
         content_hash = _str_or_empty(payload.get("contentHash"))
         size_bytes = payload.get("sizeBytes", 0)
@@ -519,6 +522,7 @@ class SyncWsSession:
             self._send_error("INTERNAL", "Internal server error")
             return False
         self.authenticated = False
+        self._access_lost = True  # the socket is closing: not even an init is taken on it any more
         self._send_error(code, why)
         if self._on_access_lost is not None:
             self._on_access_lost()  # the connection ends: its live subscription and any stream go with it
