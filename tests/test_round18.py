@@ -190,8 +190,8 @@ def test_an_invalid_index_is_dropped_then_rebuilt_without_a_cross_instance_lock(
 def test_the_path_component_check_stands_on_its_own(tmp_path, repo, monkeypatch):
     # Defense in depth: even if a non-plain id got past the id check, "../alice2/v" (a sibling
     # owner whose name starts with "alice") is not inside alice's folder.
-    import pumice_server.service as service_module
-    monkeypatch.setattr(service_module, "is_plain_vault_id", lambda v: True)
+    import pumice_server.vault_paths as vault_paths_module
+    monkeypatch.setattr(vault_paths_module, "is_plain_vault_id", lambda v: True)
     s = SyncServiceServicer(data_dir=str(tmp_path), repository=repo)
     for bad in ("../alice2/v", "."):
         with pytest.raises(ValueError):

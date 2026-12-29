@@ -623,3 +623,21 @@ def test_change_callbacks_go_through_the_dispatcher():
     fn, a = queued[0]
     fn(*a)
     assert seen == [{"path": "a.md"}]
+
+
+def test_a_purge_that_cant_remove_files_says_so(tmp_path, monkeypatch):
+    import shutil
+    r = _repo()
+    servicer, note, _ = setup_vault(tmp_path, r)
+    real = shutil.rmtree
+
+    def rmtree(p, *a, onexc=None, **k):
+        if str(p).endswith(os.path.join("vaults", "alice", "vault1")):
+            onexc(os.remove, os.path.join(str(p), "locked.md"), PermissionError("not yours"))  # a file the server can't delete
+            return
+        return real(p, *a, onexc=onexc, **k)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
+    assert response.ok is False and "locked.md" in response.error
+    assert r.load_all("alice", "vault1") == {} or not r.load_all("alice", "vault1")  # the rows are gone either way
