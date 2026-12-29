@@ -14,7 +14,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   their read-modify-write. A WebSocket message (or its payload) that isn't a JSON
   object now gets an `INVALID_ARGUMENT` error frame instead of an exception out of
   the protocol callback. Paths in the sync service's log lines are quoted, so a
-  file name with a line break can't forge log lines.
+  file name with a line break can't forge log lines. Accepting a site
+  collaboration invite takes the same lock, so it can't undo a concurrent invite or
+  removal. A WebSocket `init` whose `lastKnownChangeId` is null or not a number is
+  treated as none instead of tearing the connection down, and the MCP `delete_note`
+  history entry describes the file it really backed up (size, time, hash), not the
+  stored record when the file on the disk has changed since the last scan.
 
 - A file name that isn't valid text (an unpaired surrogate, e.g. half an emoji in a
   Windows file name) made `unstorable_reason` raise on MySQL/MariaDB, so the Delta

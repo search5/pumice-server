@@ -252,3 +252,10 @@ def test_a_message_or_payload_that_isnt_a_json_object_gets_an_error_frame(raw):
     session, sender = make_session()
     session.handle_text_message(raw)  # must not raise out of the protocol callback
     assert sender.last["op"] == "error" and sender.last["payload"]["code"] == "INVALID_ARGUMENT"
+
+
+@pytest.mark.parametrize("value", [None, "7", 1.5, True, [3]])
+def test_init_with_a_last_known_change_id_that_isnt_an_integer_is_treated_as_none(value):
+    session, sender = make_session()
+    send_envelope(session, "init", {"token": "tok", "vaultId": "vault1", "lastKnownChangeId": value})
+    assert session.authenticated is True and sender.find("init_ok") and not sender.find("push")

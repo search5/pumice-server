@@ -539,6 +539,8 @@ class SyncWsSession:
         # replaying potentially thousands of files as individual push frames instead of letting
         # the client's existing delta_req full-scan bootstrap handle it in one round trip.
         last_known_change_id = payload.get("lastKnownChangeId", 0)
+        if isinstance(last_known_change_id, bool) or not isinstance(last_known_change_id, int):
+            last_known_change_id = 0  # null or text: as if the client had none
         if last_known_change_id > 0:
             changes = self.repository.get_changes_since(self.owner_username, vault_id, last_known_change_id)
             for file_meta in changes:

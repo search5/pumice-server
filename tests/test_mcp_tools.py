@@ -1107,3 +1107,29 @@ def test_rename_note_moves_existing_history_entries():
     assert get_file_history(repo, "alice", "vault1", "a.md") == {"history": []}
     moved_history = get_file_history(repo, "alice", "vault1", "b.md")
     assert len(moved_history["history"]) == 2  # the pre-existing entry + the rename's own entry
+
+
+def test_delete_note_describes_the_file_it_really_backed_up_when_the_disk_changed_since_the_scan(tmp_path):
+    import hashlib
+    backup = tmp_path / "last.bak"
+    backup.write_bytes(b"edited on the server disk")
+
+    def deleter(owner, vault_id, path):
+        return {"backup_file_path": str(backup), "deleted_at_ms": 999, "size_bytes": 25, "modified_at_ms": 5_000_000}
+
+    repo = FakeRepository()
+    repo.seed_file("alice", "vault1", "a.md", modified_at_ms=1, size_bytes=10, content_hash="stale")
+    delete_note(repo, "alice", "vault1", "a.md", delete_file=deleter)
+    entry = repo.add_history_calls[0]
+    assert (entry["modified_at_ms"], entry["size_bytes"]) == (5_000_000, 25)
+    assert entry["content_hash"] == hashlib.sha256(b"edited on the server disk").hexdigest()
+
+
+def test_delete_note_keeps_the_stored_record_when_the_file_is_still_that_version(tmp_path):
+    def deleter(owner, vault_id, path):
+        return {"backup_file_path": str(tmp_path / "missing.bak"), "deleted_at_ms": 999, "size_bytes": 10, "modified_at_ms": 1}
+
+    repo = FakeRepository()
+    repo.seed_file("alice", "vault1", "a.md", modified_at_ms=1, size_bytes=10, content_hash="h1")
+    delete_note(repo, "alice", "vault1", "a.md", delete_file=deleter)  # no re-hash: the backup file isn't even read
+    assert repo.add_history_calls[0]["content_hash"] == "h1"

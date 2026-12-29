@@ -418,13 +418,24 @@ def _delete_note_unlocked(
     backup_file_path = delete_result.get("backup_file_path")
 
     if backup_file_path:
+        # The history row describes the file that was backed up: the stored record only while the
+        # file still is that version (it can have changed on the disk since the last scan).
+        on_disk_size = delete_result.get("size_bytes")
+        on_disk_mtime = delete_result.get("modified_at_ms")
+        same_version = (on_disk_size is None or on_disk_size == meta["size_bytes"]) and \
+            (on_disk_mtime is None or abs(on_disk_mtime - meta["modified_at_ms"]) <= 1)
+        if same_version:
+            backed_up = (meta["modified_at_ms"], meta["size_bytes"], meta["content_hash"])
+        else:
+            with open(backup_file_path, "rb") as backup_file:
+                backed_up = (on_disk_mtime, on_disk_size, hashlib.sha256(backup_file.read()).hexdigest())
         repository.add_history(
             owner_username=owner_username,
             vault_id=vault_id,
             path=path,
-            modified_at_ms=meta["modified_at_ms"],
-            size_bytes=meta["size_bytes"],
-            content_hash=meta["content_hash"],
+            modified_at_ms=backed_up[0],
+            size_bytes=backed_up[1],
+            content_hash=backed_up[2],
             backup_file_path=backup_file_path,
             device_name="MCP",
             user_name=owner_username,

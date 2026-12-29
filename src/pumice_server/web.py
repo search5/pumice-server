@@ -2522,9 +2522,15 @@ def publish_share_accept_view(request):
                             return Response(
                                 body=json.dumps({"error": "This invite is for a different email address."}).encode("utf-8"),
                                 status=403, content_type="application/json")
-                        s["accepted"] = True
-                        s["accepted_by_username"] = caller_username
-                        save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
+                        with _metadata_cache_lock(owner, vault_id):
+                            # Read again under the lock: an invite or a removal may have been saved since the walk.
+                            shares = load_publish_meta_for_update(data_dir, owner, vault_id, "shares.json", [])
+                            current = next((x for x in shares if x.get("invite_code") == code), None)
+                            if current is None:
+                                continue  # removed in the meantime
+                            current["accepted"] = True
+                            current["accepted_by_username"] = caller_username
+                            save_publish_meta(data_dir, owner, vault_id, "shares.json", shares)
                         return {"ok": True}
 
         return Response(body=json.dumps({"error": "Invalid code"}).encode("utf-8"), status=404, content_type="application/json")

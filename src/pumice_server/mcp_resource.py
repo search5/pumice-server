@@ -334,7 +334,11 @@ class McpResource(Resource):
                 except OSError:
                     pass
                 raise ToolError(f"Could not delete '{path}' ({e})")
-        return {"backup_file_path": backup_file_path, "deleted_at_ms": int(time.time() * 1000)}
+        result = {"backup_file_path": backup_file_path, "deleted_at_ms": int(time.time() * 1000)}
+        if st is not None:  # what was really backed up (the stored record may be older than the disk)
+            result["size_bytes"] = st.st_size
+            result["modified_at_ms"] = int(st.st_mtime * 1000)
+        return result
 
     def _move_vault_file(self, owner_username: str, vault_id: str, old_path: str, new_path: str) -> dict:
         """Moves a note's live file to a new path, then backs up the result -- mirrors
