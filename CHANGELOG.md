@@ -140,8 +140,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   columns as `VARBINARY`. A conditional delete in the sync service (a delete
   applies only to the version the client saw) and a backup before every delete
   (a delete without a backup is refused) protect against lost files; emptying a
-  vault is for its owner only. SQLite uses one connection per thread with WAL
-  and serialized writes; it is meant for personal and test use, and a
+  vault is for its owner only. SQLite opens a connection per use with WAL, and
+  writers queue on the busy timeout; it is meant for personal and test use, and a
   multi-user server should use PostgreSQL or MariaDB.
 - What is published is what has a row. The public page (note, permalink, alias,
   `_raw/`, `_cache.json`, `_search`), the file listing and the download serve a

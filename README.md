@@ -92,12 +92,20 @@ one-time backup and reload of the data:
   (`psql -d <new> -f dump.sql`); then start the server as usual.
   A database whose key columns use the default (deterministic) collation already compares exactly
   and starts as is; only a nondeterministic (e.g. case-insensitive ICU) collation needs this.
-- **MySQL / MariaDB** -- utf8mb4 servers only, new installs only. Older versions couldn't create
-  their tables on a utf8mb4 server at all (the primary key was over InnoDB's 3072 bytes), so there
-  is nothing to upgrade.
+- **MySQL / MariaDB** -- a new install needs nothing. Older versions couldn't create their tables
+  on a utf8mb4 server at all (the primary key was over InnoDB's 3072 bytes), but they did run on a
+  server whose default character set is latin1 or utf8mb3; such a database holds `VARCHAR` key
+  columns and is refused at startup. Dump the data only (`mysqldump --no-create-info
+  --complete-insert --hex-blob`), create an empty database on a utf8mb4 server, create the schema
+  with `uv run server --init-schema-only`, load the dump, then start as usual.
 - **CUBRID** -- unload the data only (`cubrid unloaddb -d`); create the schema in an empty
-  database with `uv run server --init-schema-only`; load the data (`cubrid loaddb -d`); then start
-  the server as usual.
+  database with `uv run server --init-schema-only`; load the data (`cubrid loaddb -d`); then **set
+  the auto-increment counters past the loaded rows** (CUBRID doesn't advance a counter for
+  explicit ids, so the first write would reuse an id that is already there):
+  `ALTER TABLE file_history AUTO_INCREMENT = <max(history_id)+1>;`
+  `ALTER TABLE vault_change_log AUTO_INCREMENT = <max(change_id)+1>;`
+  `ALTER TABLE vault_shares AUTO_INCREMENT = <max(id)+1>;`
+  Then start the server as usual.
 
 Future schema changes are planned as versioned Alembic migrations.
 

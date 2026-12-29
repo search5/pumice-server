@@ -487,10 +487,12 @@ def _canonical_keys(base: str, mapping: dict) -> dict:
     return kept
 
 
-def _file_of_row(base: str, rel: str) -> Optional[str]:
-    """The file a row's path names, if it is one inside the vault; None otherwise (through the gateway)."""
+def _file_of_row(base: str, rel: str, check_links: bool = True) -> Optional[str]:
+    """The file a row's path names, if it is one inside the vault; None otherwise (through the gateway).
+    `check_links=False` skips the resolution of symbolic links: for the public file list, which shows
+    names only (a vault with thousands of files would otherwise do several `realpath` calls per row)."""
     try:
-        target = publish_paths.resolve(base, rel, disk_limits=False, staging_names=False)
+        target = publish_paths.resolve(base, rel, disk_limits=False, staging_names=False, check_links=check_links)
     except InvalidPublishPath:
         return None
     return target.abs if os.path.isfile(target.abs) else None
@@ -673,6 +675,8 @@ def get_publish_meta_dir(data_dir: str, owner_username: str, vault_id: str) -> s
     os.makedirs(d, exist_ok=True)
     return d
 
+# Files a damaged copy of which is not read as empty (the list and a deletion answer 500 until the
+# owner sets a password again). Nothing on this branch checks them when a page is served.
 _ACCESS_CONTROL_FILES = frozenset({"passwords.json"})
 _LISTS_OF_OBJECTS = frozenset({"passwords.json", "shares.json"})  # every reader calls .get() on each item
 
@@ -735,8 +739,8 @@ def _parsed_as(path: str, default):
 def load_publish_meta_for_update(data_dir: str, owner_username: str, vault_id: str, filename: str, default):
     """What a read-modify-write view starts from. A file that can't be read, or holds the wrong
     kind of JSON, is kept aside as `<name>.corrupt-<ms>` and logged, and the view starts from the
-    default: the owner can repair a damaged file through the API (a reader that gates access
-    refuses to serve while it is damaged), and nothing is replaced unseen. If the file can't be
+    default: the owner can repair a damaged file through the API (a file in _ACCESS_CONTROL_FILES
+    still fails to read, until a change replaces it), and nothing is replaced unseen. If the file can't be
     kept aside, this raises (the view answers 500) rather than let the save destroy the only copy."""
     path = os.path.join(publish_meta_folder(data_dir, owner_username, vault_id), filename)
     if not os.path.exists(path):
@@ -1956,7 +1960,7 @@ def _render_publish_page(request, username: str, vault_id: str, path: str, via_c
         if has_index_file:
             path = index_file
         else:
-            files = sorted(rel for rel in published_paths if _file_of_row(published_base, rel))
+            files = sorted(rel for rel in published_paths if _file_of_row(published_base, rel, check_links=False))
             # The file-listing page never runs plugins (it has no note content of its own), so
             # search (see 28_실제_아키텍처_전환_Phase1_노트본문.md's Phase 3) can always load its
             # preload script here regardless of whether this vault has plugins enabled -- unlike
@@ -2384,9 +2388,9 @@ def publish_password_view(request):
         name = body.get("name")
         pw = body.get("pw")
         del_name = body.get("del")
-        # A damaged file is a 500 for the list, a deletion and the sites it protects (a deletion that
-        # started from an empty list would leave the site with no password at all); adding a password
-        # keeps the damaged file aside and starts a list with that password in it.
+        # A damaged file is a 500 for the list and for a deletion (a deletion that started from an empty
+        # list would silently drop every password and hide the damage); adding a password keeps the
+        # damaged file aside and starts a list with that password in it.
         if name and pw and not del_name:
             passwords = load_publish_meta_for_update(data_dir, owner, vault_id, "passwords.json", [])
         else:

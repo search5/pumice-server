@@ -571,10 +571,12 @@ class SqlAlchemyMetadataRepository(MetadataRepository):
     # The upgrade procedure, named by every refusal (the README's "Upgrading" section has it in full).
     _UPGRADE_PROCEDURE = (
         "This version compares key columns exactly and doesn't convert an existing database in "
-        "place. Upgrade once: back up the data only (PostgreSQL: pg_dump --data-only; CUBRID: "
-        "unloaddb -d), create an empty database, create the schema with `uv run server "
-        "--init-schema-only` (a normal start would add the admin user, which the backup's users "
-        "rows then collide with), load the data, then start as usual (see the README, \"Upgrading\")."
+        "place. Upgrade once: back up the data only (PostgreSQL: pg_dump --data-only; MySQL/MariaDB: "
+        "mysqldump --no-create-info --complete-insert --hex-blob; CUBRID: unloaddb -d), create an "
+        "empty database, create the schema with `uv run server --init-schema-only` (a normal start "
+        "would add the admin user, which the backup's users rows then collide with), load the data "
+        "(on CUBRID also set the AUTO_INCREMENT counters of file_history, vault_change_log and "
+        "vault_shares past the loaded ids), then start as usual (see the README, \"Upgrading\")."
     )
 
     def _check_key_columns(self) -> None:

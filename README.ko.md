@@ -95,11 +95,19 @@ CUBRID 서비스는 비어있는 상태로 시작합니다 -- 기존에 이미 �
   (`psql -d <새 DB> -f dump.sql`) 평소처럼 서버를 시작합니다. 키 컬럼이 기본
   정렬(결정적 정렬)이면 이미 정확히 비교하므로 그대로 시작됩니다. 비결정적 정렬(예: 대소문자를
   무시하는 ICU 정렬)일 때만 이 절차가 필요합니다.
-- **MySQL / MariaDB** -- utf8mb4 서버, 새 설치만 지원합니다. 이전 버전은 utf8mb4 서버에서 테이블을
-  아예 만들지 못했으므로(기본키가 InnoDB 한도 3072바이트를 넘음) 업그레이드할 대상이 없습니다.
+- **MySQL / MariaDB** -- 새 설치는 할 일이 없습니다. 이전 버전은 utf8mb4 서버에서 테이블을 아예
+  만들지 못했지만(기본키가 InnoDB 한도 3072바이트를 넘음), 기본 문자셋이 latin1이나 utf8mb3인
+  서버에서는 동작했습니다. 그런 DB는 키 컬럼이 `VARCHAR`이므로 시작할 때 거부됩니다. 데이터만
+  내보내고(`mysqldump --no-create-info --complete-insert --hex-blob`), utf8mb4 서버의 빈 DB에서
+  `uv run server --init-schema-only`로 스키마를 만든 뒤 덤프를 넣고 평소처럼 시작합니다.
 - **CUBRID** -- 데이터만 내보냅니다(`cubrid unloaddb -d`). 빈 DB에서
-  `uv run server --init-schema-only`로 스키마만 만들고, 데이터를 넣은 뒤(`cubrid loaddb -d`)
-  평소처럼 서버를 시작합니다.
+  `uv run server --init-schema-only`로 스키마만 만들고, 데이터를 넣은(`cubrid loaddb -d`) 뒤
+  **자동 증가 값을 넣은 행보다 크게 맞춥니다.** CUBRID는 id를 직접 지정한 삽입에서 증가 값을
+  올리지 않으므로, 맞추지 않으면 첫 쓰기가 이미 있는 id를 다시 쓰려 합니다.
+  `ALTER TABLE file_history AUTO_INCREMENT = <max(history_id)+1>;`
+  `ALTER TABLE vault_change_log AUTO_INCREMENT = <max(change_id)+1>;`
+  `ALTER TABLE vault_shares AUTO_INCREMENT = <max(id)+1>;`
+  그 뒤 평소처럼 서버를 시작합니다.
 
 앞으로의 스키마 변경은 버전이 붙은 Alembic 마이그레이션으로 할 계획입니다.
 

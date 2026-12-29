@@ -91,3 +91,11 @@ def test_ids_ending_in_a_space_are_refused_only_where_the_database_pads(tmp_path
     with pytest.raises(InvalidPublishPath):
         vault_base(str(tmp_path), _Repo(pads=True), "alice", "vault1 ")
     assert vault_base(str(tmp_path), _Repo(), "alice", "vault1") == os.path.join(str(tmp_path), "published", "alice", "vault1")
+
+
+def test_a_listing_can_leave_out_the_link_check(base, tmp_path):
+    outside = tmp_path / "secret"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(base, "link"))
+    assert reason(base, "link/s.md") == publish_paths.TRAVERSAL
+    assert resolve(base, "link/s.md", check_links=False).rel == "link/s.md"

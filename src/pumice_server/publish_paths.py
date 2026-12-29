@@ -101,8 +101,10 @@ def text_error(path, disk_limits: bool = True, staging_names: bool = True) -> Op
     return None
 
 
-def resolve(base: str, rel, disk_limits: bool = True, staging_names: bool = True) -> PublishTarget:
-    """The file `rel` names under `base`, or InvalidPublishPath."""
+def resolve(base: str, rel, disk_limits: bool = True, staging_names: bool = True,
+            check_links: bool = True) -> PublishTarget:
+    """The file `rel` names under `base`, or InvalidPublishPath. `check_links=False` leaves out the
+    symbolic-link check, for a caller that only lists names and opens nothing."""
     reason = text_error(rel, disk_limits, staging_names)
     if reason:
         raise InvalidPublishPath(reason)
@@ -112,7 +114,6 @@ def resolve(base: str, rel, disk_limits: bool = True, staging_names: bool = True
     if not is_inside(base, full):
         raise InvalidPublishPath(TRAVERSAL)
     # A symbolic link inside the vault's folder that points out of it is no file of the vault.
-    real_base = os.path.realpath(base)
-    if not is_inside(real_base, os.path.realpath(full)):
+    if check_links and not is_inside(os.path.realpath(base), os.path.realpath(full)):
         raise InvalidPublishPath(TRAVERSAL)
     return PublishTarget(base=base, rel=os.path.relpath(full, base).replace(os.sep, "/"), abs=full)
