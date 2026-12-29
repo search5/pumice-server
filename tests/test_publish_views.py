@@ -2848,3 +2848,13 @@ def test_a_full_memo_drops_only_its_older_half(repo, tmp_path, monkeypatch):
         web._other_publish_spellings(request, base, f"u{i}", "v", "a.md")
     web._other_publish_spellings(request, base, "new", "v", "a.md")
     assert set(web._ODD_SPELLING_FREE[repo]) == {("u2", "v"), ("u3", "v"), ("new", "v")}
+
+
+def test_the_owners_list_resolves_the_base_once(repo, tmp_path, monkeypatch):
+    for name in ("a.md", "b.md", "c.md"):
+        upload(repo, tmp_path, "alice", "vault1", name, b"# x")
+    calls = []
+    real = web.publish_paths.link_free_base
+    monkeypatch.setattr(web.publish_paths, "link_free_base", lambda base: calls.append(base) or real(base))
+    listing = web.publish_list_view(FakeRequest(repo, tmp_path, owner="alice", vault_id="vault1"))
+    assert [f["path"] for f in listing["files"]] == ["a.md", "b.md", "c.md"] and len(calls) == 1

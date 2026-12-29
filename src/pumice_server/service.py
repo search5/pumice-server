@@ -379,7 +379,7 @@ class SyncServiceServicer:
 
                             _backup_file(full_path, backup_file_path)
 
-                            # Recorded in the locked save (see _scan_and_merge), only if no
+                            # Recorded in the locked save (see _scan_save), only if no
                             # writer recorded the path meanwhile.
                             first_scan.append((file_rel, mtime_ms, size, content_hash, backup_file_path))
                         except Exception as backup_err:
@@ -1629,7 +1629,7 @@ class SyncServiceServicer:
                         if not_removed:
                             # The rows are gone, but files stay (e.g. owned by another user): the
                             # next scan would sync them back as new, so the owner must be told.
-                            raise OSError(f"{len(not_removed)} file(s) of the vault could not be removed, first: {not_removed[0]}")
+                            raise OSError(f"{len(not_removed)} file(s) of the vault could not be removed; see the server log")
                     finally:
                         # Once it's done (or failed half way): a walk that began meanwhile saw the
                         # old count, so its save re-checks the files it found.

@@ -487,12 +487,13 @@ def _canonical_keys(base: str, mapping: dict) -> dict:
     return kept
 
 
-def _file_of_row(base: str, rel: str, check_links: bool = True) -> Optional[str]:
+def _file_of_row(base: str, rel: str, check_links: bool = True, real_base: Optional[str] = None) -> Optional[str]:
     """The file a row's path names, if it is one inside the vault; None otherwise (through the gateway).
     `check_links=False` skips the resolution of symbolic links: for the public file list, which shows
     names only (a vault with thousands of files would otherwise do several `realpath` calls per row)."""
     try:
-        target = publish_paths.resolve(base, rel, disk_limits=False, staging_names=False, check_links=check_links)
+        target = publish_paths.resolve(base, rel, disk_limits=False, staging_names=False,
+                                       check_links=check_links, real_base=real_base)
     except InvalidPublishPath:
         return None
     return target.abs if os.path.isfile(target.abs) else None
@@ -1379,6 +1380,7 @@ def publish_list_view(request):
 
         data_dir = request.registry.settings.get("data_dir")
         published_base = publish_paths.vault_base(data_dir, request.repository, request.context.owner, vault_id)
+        real_published_base = publish_paths.link_free_base(published_base)  # once, not once per row
 
         # One entry per file, under its canonical spelling: rows an older upload stored as "./b.md"
         # next to "b.md" would otherwise look like a second file (and a client removing it would
@@ -1393,7 +1395,7 @@ def publish_list_view(request):
 
         enriched_files = []
         for f in collapsed.values():
-            file_path = _file_of_row(published_base, f["path"])
+            file_path = _file_of_row(published_base, f["path"], real_base=real_published_base)
             ctime_ms = 0
             mtime_ms = 0
             size = 0

@@ -13,7 +13,7 @@ see #10_실시간_변경_알림_구현_계획.md 7절.
 llm-wiki/07-push-file-metadata.md): notify_change() now carries the changed file's own metadata
 dict (path/modified_at_ms/size_bytes/content_hash/is_deleted) instead of a bare "something
 changed" signal, matching real Obsidian Sync's push op -- callers with a batch of changed files
-(see service.py's _scan_and_merge) call notify_change() once per changed file via
+(see service.py's _scan_save) call notify_change() once per changed file via
 diff_changed_files() below, rather than once per batch.
 """
 
@@ -62,7 +62,7 @@ def _normalize_metadata(files: dict) -> dict:
 def diff_changed_files(before: dict, after: dict) -> dict:
     """The subset of `after` whose (content_hash, is_deleted) actually differs from `before`
     (including paths present only in `after`) -- one entry per file a caller with a batch of
-    changes (e.g. _scan_and_merge's whole-vault rescan) should call notify_change() for
+    changes (e.g. _scan_save's whole-vault rescan) should call notify_change() for
     individually, so a push carries that one file's real metadata instead of a bare "something
     changed in this vault" flag. Same normalization as did_metadata_change (ignores everything
     but content_hash/is_deleted, so DB-row-vs-scan-dict key-set mismatches between callers can
@@ -74,14 +74,14 @@ def diff_changed_files(before: dict, after: dict) -> dict:
 
 def did_metadata_change(before: dict, after: dict) -> bool:
     """Whether a vault's file metadata actually differs between two snapshots (e.g.
-    _scan_and_merge()'s metadata_files before vs. merged_files about to be saved). Delta gets
+    _scan_save()'s metadata_files before vs. merged_files about to be saved). Delta gets
     called on every sync/poll cycle regardless of whether anything changed, so callers must gate
     notify_change() on this -- otherwise a client's own no-op Delta would notify its own /watch
     subscription and every other device's, every single cycle.
 
     Normalizes both sides to (content_hash, is_deleted) per path before comparing -- a plain
     `before != after` looks correct but is NOT: repository.load_all() returns full DB rows
-    (owner_username, vault_id, path, ...) while _scan_and_merge() builds its own dicts with only
+    (owner_username, vault_id, path, ...) while _scan_save() builds its own dicts with only
     5 keys (no owner_username/vault_id). That key-set mismatch made this return True on every
     single call regardless of real changes, which meant every sync -- including one triggered
     purely by receiving a live-update notification -- renotified itself: an infinite

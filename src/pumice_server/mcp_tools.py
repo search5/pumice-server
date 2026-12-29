@@ -166,7 +166,7 @@ def resolve_vault_file_path(data_dir: str, owner_username: str, vault_id: str, r
                             must_exist: bool = True, refuse_trailing_space: bool = False,
                             changing: bool = False) -> str:
     """Resolves a note's live on-disk path under data_dir/vaults/<owner>/<vault_id>/ (the tree
-    service.py's _scan_and_merge treats as a vault's current content -- distinct from history's
+    service.py's _scan_save treats as a vault's current content -- distinct from history's
     per-version backup files). Rejects any relative_path that would escape that directory, via a
     real path-component comparison (os.path.commonpath) rather than a string-prefix check, since
     e.g. ".../vault1" is not a prefix-safe boundary against ".../vault1x"."""

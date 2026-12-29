@@ -639,5 +639,6 @@ def test_a_purge_that_cant_remove_files_says_so(tmp_path, monkeypatch):
 
     monkeypatch.setattr(shutil, "rmtree", rmtree)
     response = asyncio.run(servicer.PurgeVault(wire_types.PurgeRequest(vault_id="vault1"), AuthContext()))
-    assert response.ok is False and "locked.md" in response.error
+    assert response.ok is False and "1 file(s)" in response.error
+    assert str(tmp_path) not in response.error  # the server's folder layout stays in the log
     assert r.load_all("alice", "vault1") == {} or not r.load_all("alice", "vault1")  # the rows are gone either way
