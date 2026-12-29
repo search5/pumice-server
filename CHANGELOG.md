@@ -28,8 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   vault ids in the sync service's log lines are quoted too. An open WebSocket sync
   session now re-checks its device token and (for a shared vault) its share before
   each operation: a revoked token, a deleted account or a removed collaborator is
-  refused at the next operation and has to `init` again, instead of keeping access
-  for as long as the connection stays open. Unexpected errors on the WebSocket and
+  refused at the next operation and the connection is closed (code 4003, which also
+  ends its live change subscription), instead of keeping access for as long as the
+  connection stays open. Unexpected errors on the WebSocket and
   a failed push's file move answer with a fixed message (the cause is in the server
   log) instead of the exception text, which can hold server paths or database details.
 
