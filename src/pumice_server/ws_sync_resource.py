@@ -616,6 +616,8 @@ class SyncWebSocketProtocol(WebSocketServerProtocol):
 
     def _on_change(self, file_meta: dict) -> None:
         assert self._session is not None
+        if getattr(self, "state", self.STATE_OPEN) != self.STATE_OPEN:
+            return  # queued before the connection closed: nothing to tell a closed socket
         self._send_json({
             "op": "push",
             "payload": {

@@ -1047,7 +1047,8 @@ def user_login_view(request):
         }
     except Exception as e:
         logger.error(f"User login process failed: {e}")
-        return Response(body=json.dumps({"error": str(e)}).encode("utf-8"), status=500, content_type="application/json")
+        # Not str(e): this view is public, and a database error names the host, user and statement.
+        return Response(body=json.dumps({"error": "Internal server error"}).encode("utf-8"), status=500, content_type="application/json")
 
 @view_config(route_name='get_token_info', renderer='json', permission=NO_PERMISSION_REQUIRED)
 def get_token_info(request):

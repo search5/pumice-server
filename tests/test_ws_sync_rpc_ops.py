@@ -378,3 +378,14 @@ def test_ws_protocol_on_change_sends_push_with_real_file_metadata(tmp_path, repo
         "op": "push",
         "payload": {"vaultId": "vault1", "path": "a.md", "modifiedAtMs": 1000, "sizeBytes": 5, "contentHash": "h1", "isDeleted": False},
     }]
+
+
+def test_ws_protocol_on_change_after_the_socket_closed_sends_nothing():
+    from pumice_server.ws_sync_resource import SyncWebSocketProtocol
+    sent = []
+    proto = SyncWebSocketProtocol.__new__(SyncWebSocketProtocol)
+    proto._session = type("S", (), {"vault_id": "v"})()
+    proto.state = SyncWebSocketProtocol.STATE_CLOSED
+    proto.sendMessage = lambda *a, **k: sent.append(a)
+    proto._on_change({"path": "a.md", "modified_at_ms": 1, "size_bytes": 1, "content_hash": "h", "is_deleted": False})
+    assert sent == []
