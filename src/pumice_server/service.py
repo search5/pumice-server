@@ -559,8 +559,13 @@ class SyncServiceServicer:
         # Under the path's lock, shared with uploads (finalize_pushed_file/finalize_deduped_file):
         # the re-check, the remove and the tombstone happen without an upload in between.
         with self._merge_lock(owner_username, vault_id, path):
-            return self._delete_on_server_locked(vault_path, owner_username, vault_id, path, old_meta, c_time, s_time,
+            meta = self._delete_on_server_locked(vault_path, owner_username, vault_id, path, old_meta, c_time, s_time,
                                                  device_name, user_name, expected_hash)
+        # Like an upload (finalize_pushed_file): the devices connected to the vault learn of the
+        # tombstone right away, not at their next Delta. (Not for a refused delete: nothing changed.)
+        if self.change_notifier is not None and not meta.get("refused"):
+            self.change_notifier.notify_change(owner_username, vault_id, meta)
+        return meta
 
     def _delete_on_server_locked(self, vault_path: str, owner_username: str, vault_id: str, path: str,
                                  old_meta: Optional[dict], c_time: int, s_time: int,

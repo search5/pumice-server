@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- A note deleted through a Delta (a device's tombstone) is now pushed live to the
+  other devices connected to the vault, like an upload; they used to learn of it
+  only at their next Delta or reconnect.
+
 - A first start with SQLite (the default) crashed with `unable to open database
   file` when the data directory didn't exist yet; the server now creates it
   before opening the database (also for `--init-schema-only`).

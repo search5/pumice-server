@@ -1394,3 +1394,24 @@ def test_history_restore_rejects_another_vaults_history_entry(tmp_path, repo):
     response = asyncio.run(servicer.RestoreHistoryVersion(request, FakeContext()))
     assert response.ok is False
     assert not (note.parent / "secret.md").exists()
+
+
+def test_a_delta_delete_is_pushed_live_to_the_devices_connected_to_the_vault(tmp_path, repo):
+    from pumice_server.change_notifier import ChangeNotifier
+    servicer, note, server_hash = setup_vault(tmp_path, repo)
+    servicer.change_notifier = ChangeNotifier()
+    seen = []
+    servicer.change_notifier.subscribe("alice", "vault1", seen.append)
+    delta(servicer, [tombstone(base_hash=server_hash)])
+    assert not note.exists()
+    assert [(m["path"], m["is_deleted"]) for m in seen] == [("note.md", True)]
+
+
+def test_a_refused_delta_delete_pushes_nothing(tmp_path, repo):
+    from pumice_server.change_notifier import ChangeNotifier
+    servicer, note, server_hash = setup_vault(tmp_path, repo)
+    servicer.change_notifier = ChangeNotifier()
+    seen = []
+    servicer.change_notifier.subscribe("alice", "vault1", seen.append)
+    delta(servicer, [tombstone(base_hash="0" * 64)])  # not the version on the server
+    assert note.exists() and seen == []
