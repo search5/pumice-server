@@ -18,7 +18,6 @@ import logging
 import os
 import stat as stat_module
 import secrets
-import shutil
 import time
 from contextlib import asynccontextmanager
 from typing import Dict, Optional

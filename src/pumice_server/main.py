@@ -1,7 +1,6 @@
 import os
 import sys
 import logging
-import time
 from dotenv import load_dotenv
 
 # Automatically load the .env file

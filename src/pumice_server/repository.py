@@ -18,7 +18,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool, StaticPool
 from sqlalchemy.types import VARBINARY, VARCHAR, TypeDecorator
 
-from .vault_paths import is_reserved_owner_name, is_plain_owner_name
+from .vault_paths import is_plain_owner_name
 
 # The server runs as exactly one process per database (and data_dir): nothing here guards against a
 # second server process writing the same tables.
@@ -31,9 +31,10 @@ from .vault_paths import is_reserved_owner_name, is_plain_owner_name
 # Upgrading an existing database to this schema is a one-time backup and reload (data only, into a
 # database this version created) -- never an in-place conversion at startup. At startup the key
 # columns are only checked (read-only, _check_key_columns); a mismatch refuses to start
-# (SchemaUpgradeRequired), naming the columns. MySQL/MariaDB: utf8mb4 servers only, and fresh
-# installs only -- before this schema the server couldn't create its tables there at all
-# (file_metadata's utf8mb4 PK was 3420 bytes, over InnoDB's 3072), so there's nothing to upgrade. Where the exact collation available still compares
+# (SchemaUpgradeRequired), naming the columns. MySQL/MariaDB: a new install stores the key columns as
+# VARBINARY on any server character set. A database an older version created on a latin1 or utf8mb3
+# server has VARCHAR keys and is refused the same way (on a utf8mb4 server the older version couldn't
+# create its tables at all: file_metadata's PK was 3420 bytes, over InnoDB's 3072). Where the exact collation available still compares
 # space-padded (CUBRID's VARCHAR: 'a.md' = 'a.md '), paths ending in a space are refused
 # (pads_trailing_spaces).
 PATH_LENGTH = 500

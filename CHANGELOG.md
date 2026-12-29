@@ -57,8 +57,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   403. An upload takes both only from the headers, parameters and URL. If the
   final step of an upload (putting the file in place) fails, the row and its
   aliases go back to what they were (an alias taken over from another file
-  returns to it). The staged file and its folder are synced to disk before the
-  row is relied on, so a power loss can't leave a row for an empty file.
+  returns to it). The staged file is synced to disk before its row is stored, so
+  a power loss can't leave a row for an empty file; the rename into place and
+  its folder are synced right after the row, so a power loss in between can
+  leave a row without a file (a re-upload repairs it).
 - A request without a vault id (no `obs-id`, parameter or body id) made the
   vault-scoped endpoints work on the owner's own folders: the publish file
   endpoints on the whole `published/<owner>` folder (an upload with
