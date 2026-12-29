@@ -342,3 +342,11 @@ def test_a_file_entry_with_null_time_or_size_is_read_as_zero():
     from pumice_server.ws_sync_resource import _file_meta_from_dict
     m = _file_meta_from_dict({"path": "a.md", "modifiedAtMs": None, "sizeBytes": "7"})
     assert (m.modified_at_ms, m.size_bytes) == (0, 0)
+
+
+def test_a_fractional_or_float_form_time_keeps_its_value():
+    from pumice_server.ws_sync_resource import _file_meta_from_dict
+    assert _file_meta_from_dict({"path": "a.md", "modifiedAtMs": 1700000000000.5}).modified_at_ms == 1700000000000
+    assert _file_meta_from_dict({"path": "a.md", "modifiedAtMs": 1.7e12}).modified_at_ms == 1700000000000
+    for bad in (float("nan"), float("inf"), True, None, "5"):
+        assert _file_meta_from_dict({"path": "a.md", "modifiedAtMs": bad}).modified_at_ms == 0

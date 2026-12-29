@@ -105,9 +105,15 @@ def _str_or_empty(value) -> str:
 
 
 def _int_or_zero(value) -> int:
-    # A time or a size is a number; null or text from a buggy client is 0 rather than an error
-    # that would fail every later cycle of that device.
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    # A time or a size is a number (a time can arrive fractional, like a stat's mtimeMs); null or
+    # text from a buggy client is 0 rather than an error that would fail every later cycle.
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value == value and value not in (float("inf"), float("-inf")):
+        return int(value)
+    return 0
 
 
 def _file_meta_from_dict(d: dict) -> "wire_types.FileMeta":
