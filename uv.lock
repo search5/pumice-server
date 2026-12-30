@@ -857,7 +857,7 @@ wheels = [
 
 [[package]]
 name = "pumice-server"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "autobahn", extra = ["twisted"] },
