@@ -802,7 +802,10 @@ class SyncServiceServicer:
         # One lookup for every tombstoned path the cursor may have to judge.
         path_change_ids = {}
         if synced_change_id:
-            candidates = [p for p, m in client_files.items() if m["is_deleted"] and p in server_files and not server_files[p]["is_deleted"]]
+            # (A client tombstone over a live server file, or a live client file over a server
+            # tombstone: either way the path's latest change decides what this device has seen.)
+            candidates = [p for p, m in client_files.items()
+                          if p in server_files and m["is_deleted"] != server_files[p]["is_deleted"]]
             if candidates:
                 path_change_ids = await asyncio.to_thread(
                     self.repository.get_paths_latest_change_ids, owner_username, request.vault_id, candidates
@@ -901,8 +904,19 @@ class SyncServiceServicer:
 
                 elif s_del and not c_del:
                     # Deleted on the server -> propagate the tombstone to the client (a download
-                    # instruction that prompts the client to remove its own file)
-                    need_download.append(wire_types.FileMeta(**server_meta))
+                    # instruction that prompts the client to remove its own file) -- but only for
+                    # an old copy of the deleted file. A file can be made again at any time (an
+                    # editor reuses the lowest free "Untitled N"), and deleting that one would
+                    # destroy a new note: it is uploaded instead (docs/specs/recreate-after-delete.md).
+                    #  1. The device already saw the deletion (its cursor is at or past the path's
+                    #     latest change, the deletion): what it has here was made after.
+                    #  2. The file is not older than the deletion (made or edited since; a tie keeps
+                    #     the file): it is not the deleted version, whichever device's clock is off.
+                    saw_deletion = bool(synced_change_id) and path_change_ids.get(path, 0) <= synced_change_id
+                    if saw_deletion or c_time >= s_time:
+                        need_upload.append(path)
+                    else:
+                        need_download.append(wire_types.FileMeta(**server_meta))
                     continue
 
                 # 2. Regular files (both sides exist) — compare hashes

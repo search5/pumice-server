@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A file made again at a path the server holds a deletion record for is uploaded instead of
+  deleted. The Delta used to answer "deleted" whenever the server had a tombstone and the device
+  had a live file there, whatever the file's time was, so a new note that reused a deleted name
+  (an editor's lowest free "Untitled 9") was trashed on the device before it reached the server
+  and its open tab closed. Now the file is uploaded when the device had already seen the
+  deletion (its `synced_change_id` is at or past the path's latest change) or when the file is
+  not older than the deletion (a tie keeps the file); only an old copy the deletion never
+  reached is still removed. Spec: `docs/specs/recreate-after-delete.md`.
+
 ## [0.3.0] - 2026-12-30
 
 ### Fixed
